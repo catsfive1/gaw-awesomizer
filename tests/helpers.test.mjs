@@ -33,9 +33,19 @@ function extractRE(src) {
 const RE = extractRE(src);
 
 // ─── getPostAge ─────────────────────────────────────────────────────────────
-// Reads time[datetime] attr OR parses age-text ("3 hours", "2 days").
-// References RE.AGE_TEXT so we inject the extracted RE object.
-const getPostAge = loadFn(src, 'getPostAge', { RE });
+// Reads data-created / time[datetime] / time[title] / age-text ("6 hours",
+// "3 hours", "2 days"). References RE.AGE_TEXT so we inject the extracted
+// RE object. Since v1.1.8 (ab0c844) getPostAge delegates to the new
+// hoursFromDate / hoursFromRelative helpers — slice them from the same
+// REAL source and inject them too. Pre-1.1.8 trees (e.g. b9eec6f = 1.1.4)
+// don't define those helpers, so there getPostAge compiles standalone and
+// the age tests below stay RED against it — proof they aren't vacuously
+// green on pre-fix code.
+const ageGlobals = {};
+for (const helper of ['hoursFromDate', 'hoursFromRelative']) {
+  if (new RegExp('function\\s+' + helper + '\\s*\\(').test(src)) ageGlobals[helper] = loadFn(src, helper, { RE });
+}
+const getPostAge = loadFn(src, 'getPostAge', { RE, ...ageGlobals });
 
 test('getPostAge: returns hours from time[datetime] element', () => {
   // Build a fake post element with a <time> child

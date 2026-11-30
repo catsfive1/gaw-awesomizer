@@ -1,0 +1,25 @@
+PASS  T1  getPostExternalUrl: div.tweet[data-tweet] -> twitter status URL
+PASS  T2  getPostAge: "6 hours" with no "ago" (time.timeago text) -> 6
+PASS  T3  getPostExternalUrl: leftover .preview-parent[href] still resolves
+PASS  T4  getPostAge(null) bad-input -> 0, no throw
+PASS  T5  getPostAge(empty post) bad-input -> 0, no throw
+PASS  T6  RE.AGE_TEXT accepts " ago"-optional units (hoursFromDate/hoursFromRelative sane)
+PASS  T7  isSiteHost: internal/share hosts true, external false
+PASS  T8  getPostExternalUrl: title <a> old-skin fallback still resolves
+PASS  C1  classify: declared image/jpeg -> kind image, no text
+PASS  C2  classify: JPEG magic, no content-type -> kind image
+PASS  C3  classify: PNG magic, no content-type -> kind image
+PASS  C4  classify: application/pdf -> not text
+PASS  C5  classify: application/octet-stream (HTML-looking body) -> binary, no text
+PASS  C6  classify: text/html utf-8 decodes (é + CJK intact)
+PASS  C7  classify: text/html, meta-sniffed windows-1252 decodes é
+PASS  C8  classify: text/plain with declared windows-1252 decodes é
+PASS  C9  classify: text/html full of U+FFFD -> garbage, no text
+PASS  C10  classify: text/plain high C0-control ratio -> garbage, no text
+PASS  C11  classify: gzip magic, no content-type -> binary, never decoded
+PASS  C12  classify: application/json -> kind json WITH text (APIs keep working)
+PASS  W1  FOXY_FETCH responds with kind + contentType (classify wired in background)
+PASS  W2  content.js consumes kind: shim passes it, fetchOG branches on it
+PASS  W3  version bumped to 1.1.8 in content.js + manifest.json
+
+SUMMARY: 23/23 pass, 0 fail (unexpected failures: 0)
