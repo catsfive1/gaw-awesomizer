@@ -6,7 +6,7 @@
 (async function() {
     'use strict';
 
-    const VERSION = '1.1.4';
+    const VERSION = '1.1.8';
     const SCRIPT_NAME = 'GAW Awesomizer';
 
     if (window.__PE_INIT) return;
@@ -54,7 +54,9 @@
             if (chrome.runtime.lastError || !response) { if (onerror) onerror(); return; }
             if (response.error === 'timeout') { if (ontimeout) ontimeout(); return; }
             if (response.error) { if (onerror) onerror(); return; }
-            if (onload) onload({ status: response.status, responseText: response.text });
+            // v1.1.8: the relay classifies the body (classifyPreviewResponse) —
+            // kind + contentType ride along so fetchOG never text-parses binary.
+            if (onload) onload({ status: response.status, responseText: response.text, kind: response.kind, contentType: response.contentType });
         });
     }
 
@@ -93,7 +95,7 @@
         document.head.appendChild(style);
 
         function findPostsContainer() {
-            const selectors = ['.content .post-listing', '.content .post-list', '.content .posts', '.user-page .posts', '.profile-page .posts', '#posts', '.post-listing', 'main .posts'];
+            const selectors = ['.content .post-listing', '.content .post-list', '.main-content.post-list', '.post-list', '.content .posts', '.user-page .posts', '.profile-page .posts', '#posts', '.post-listing', 'main .posts'];
             for (const sel of selectors) { const c = document.querySelector(sel); if (c) return c; }
             const firstPost = document.querySelector('.post');
             if (firstPost) return firstPost.parentElement;
@@ -107,6 +109,7 @@
                 doc.querySelector('.next-page'),
                 doc.querySelector('a[href*="page="]'),
                 doc.querySelector('a[href*="after="]'),
+                doc.querySelector('a[href*="from="]'),
             ];
             for (const a of candidates) {
                 if (a) {
@@ -430,7 +433,7 @@
     // =========================================================================
     // CONSTANTS & CONFIG
     // =========================================================================
-    const RE = { UUID_LINK: /\/p\/([a-zA-Z0-9_-]+)/, NUMERIC_ID_6: /^\d{6,}$/, NUMERIC_ID: /^\d+$/, NUMERIC_ID_7: /^\d{7,}$/, AGE_TEXT: /(\d+)\s*(second|sec|minute|min|hour|hr|h|day|d|week|w|month|mo|year|y)[s]?\s+ago/i, JUST_NOW: /just now/i, TWEET_URL: /(?:twitter|x)\.com\/\w+\/status\/(\d+)/, IMG_EXT: /\.(jpg|jpeg|png|gif|webp)/i, COMMENT_TEXT: /^\d+\s*comment/, JSON_ID: /"id"\s*:\s*(\d{7,})/, DATA_ID: /data-id="(\d{7,})"/, MEDIA_PATH: /\/(preview|thumb|icon|small|medium)\//, USER_LINK: /^\/u\/([^\/\?]+)/ };
+    const RE = { UUID_LINK: /\/p\/([a-zA-Z0-9_-]+)/, NUMERIC_ID_6: /^\d{6,}$/, NUMERIC_ID: /^\d+$/, NUMERIC_ID_7: /^\d{7,}$/, AGE_TEXT: /(\d+)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|h|days?|d|weeks?|w|months?|mos?|years?|y)\b(?:\s+ago)?/i, JUST_NOW: /just now/i, TWEET_URL: /(?:twitter|x)\.com\/\w+\/status\/(\d+)/, IMG_EXT: /\.(jpg|jpeg|png|gif|webp)/i, COMMENT_TEXT: /^\d+\s*comment/, JSON_ID: /"id"\s*:\s*(\d{7,})/, DATA_ID: /data-id="(\d{7,})"/, MEDIA_PATH: /\/(preview|thumb|icon|small|medium)\//, USER_LINK: /^\/u\/([^\/\?]+)/ };
 
     const DOMAIN_BADGES = { 'twitter.com': { icon: '\u{1D54F}', color: '#1DA1F2' }, 'x.com': { icon: '\u{1D54F}', color: '#1DA1F2' }, 'youtube.com': { icon: '▶', color: '#FF0000' }, 'youtu.be': { icon: '▶', color: '#FF0000' }, 'rumble.com': { icon: '🟢', color: '#85c742' }, 'bitchute.com': { icon: '₿', color: '#EF4136' }, 'gab.com': { icon: 'G', color: '#21cf7a' }, 'truthsocial.com': { icon: 'T', color: '#5448ee' }, 'gettr.com': { icon: 'G', color: '#FF0000' }, 'instagram.com': { icon: '📷', color: '#E4405F' }, 'tiktok.com': { icon: '♪', color: '#000000' }, 'reddit.com': { icon: 'r/', color: '#FF4500' }, 'foxnews.com': { icon: 'FOX', color: '#003366' }, 'breitbart.com': { icon: 'BB', color: '#F37021' }, 'thegatewaypundit.com': { icon: 'TGP', color: '#C41230' }, 'zerohedge.com': { icon: 'ZH', color: '#F7931A' }, 'dailycaller.com': { icon: 'DC', color: '#00A4E4' }, 'nypost.com': { icon: 'NYP', color: '#C4122F' }, 'epochtimes.com': { icon: 'ET', color: '#1a3668' } };
 
@@ -501,7 +504,7 @@
     // writes on failure paths grew it unbounded. Centralized here too.
     function setPostLink(uuid, info) { STATE.postLinkCache.set(uuid, info); lruTrim(STATE.postLinkCache, CACHE_LIMITS.postLinks); }
     function esc(s) { const d = document.createElement('div'); d.textContent = s || ''; return d.innerHTML; }
-    function apiCall(url, opts = {}) { return new Promise(r => { GM_xmlhttpRequest({ method: opts.method || 'GET', url, timeout: opts.timeout || NET.OG_TIMEOUT, headers: opts.json ? { 'Accept': 'application/json' } : undefined, onload: (res) => r({ ok: res.status >= 200 && res.status < 400, status: res.status, text: res.responseText }), onerror: () => r({ ok: false, error: 'network' }), ontimeout: () => r({ ok: false, error: 'timeout' }) }); }); }
+    function apiCall(url, opts = {}) { return new Promise(r => { GM_xmlhttpRequest({ method: opts.method || 'GET', url, timeout: opts.timeout || NET.OG_TIMEOUT, headers: opts.json ? { 'Accept': 'application/json' } : undefined, onload: (res) => r({ ok: res.status >= 200 && res.status < 400, status: res.status, text: res.responseText, kind: res.kind, contentType: res.contentType }), onerror: () => r({ ok: false, error: 'network' }), ontimeout: () => r({ ok: false, error: 'timeout' }) }); }); }
 
     function showSnack(msg, type, duration) {
         document.getElementById('pe-snack')?.remove();
@@ -546,23 +549,47 @@
     // know week/month/year, so week-old+ posts parsed as age 0 and NEVER hid
     // ("old posts don't disappear"). Order: data-created attr (Win-ModTools
     // enrichment) → <time datetime> → relative-text parse with full units.
-    function getPostAge(p) {
-        const dc = parseInt(p.getAttribute('data-created') || '', 10);
-        if (!isNaN(dc) && dc > 0) return (Date.now() - dc) / 3600000;
-        const t = p.querySelector('time'); if (t) { const d = t.getAttribute('datetime'); if (d) { const a = (Date.now() - new Date(d).getTime()) / 3600000; if (!isNaN(a) && a >= 0) return a; } }
-        const flat = p.innerText.replace(/\n/g, ' ');
-        if (RE.JUST_NOW.test(flat)) return 0;
+    // v1.1.8 (0.4.0 port, 28 Nov 2026 scored.co skin): GAW still has
+    // time[datetime]; PDW mobile-style dumps often have only
+    // time.timeago[title] ("Sat Nov 28 02:13:19 GMT 2026") and visible text
+    // "6 hours" with NO "ago" and no datetime. The previous AGE_TEXT required
+    // " ago", so those posts parsed as age 0 and never hid.
+    function hoursFromDate(ms) {
+        const a = (Date.now() - ms) / 3600000;
+        return (!isNaN(a) && a >= 0) ? a : null;
+    }
+    function hoursFromRelative(text) {
+        if (!text) return null;
+        const flat = String(text).replace(/\n/g, ' ');
+        if (RE.JUST_NOW && RE.JUST_NOW.test(flat)) return 0;
         const m = flat.match(RE.AGE_TEXT);
-        if (m) { const v = parseInt(m[1]), u = m[2].toLowerCase();
-            if (u.startsWith('s')) return v / 3600;
-            if (u.startsWith('mi')) return v / 60;
-            if (u.startsWith('h')) return v;
-            if (u.startsWith('d')) return v * 24;
-            if (u.startsWith('w')) return v * 168;
-            if (u.startsWith('mo')) return v * 720;
-            if (u.startsWith('y')) return v * 8760;
+        if (!m) return null;
+        const v = parseInt(m[1], 10), u = m[2].toLowerCase();
+        if (u.startsWith('s')) return v / 3600;
+        if (u.startsWith('mi')) return v / 60;
+        if (u.startsWith('h')) return v;
+        if (u.startsWith('d')) return v * 24;
+        if (u.startsWith('w')) return v * 168;
+        if (u.startsWith('mo')) return v * 720;
+        if (u.startsWith('y')) return v * 8760;
+        return null;
+    }
+    function getPostAge(p) {
+        if (!p) return 0;
+        const dc = parseInt(p.getAttribute && p.getAttribute('data-created') || '', 10);
+        if (!isNaN(dc) && dc > 1e11) { const a = hoursFromDate(dc); if (a != null) return a; }
+        if (!isNaN(dc) && dc > 1e9 && dc < 1e11) { const a = hoursFromDate(dc * 1000); if (a != null) return a; }
+        const t = p.querySelector && p.querySelector('time');
+        if (t) {
+            const d = t.getAttribute('datetime');
+            if (d) { const a = hoursFromDate(new Date(d).getTime()); if (a != null) return a; }
+            const title = t.getAttribute('title');
+            if (title) { const ms = Date.parse(title); if (!isNaN(ms)) { const a = hoursFromDate(ms); if (a != null) return a; } }
+            const rel = hoursFromRelative(t.textContent || '');
+            if (rel != null) return rel;
         }
-        return 0;
+        const rel2 = hoursFromRelative(p.innerText || '');
+        return rel2 != null ? rel2 : 0;
     }
     // Use getAttribute('class') not .className — SVG elements have className as SVGAnimatedString object which crashes .toLowerCase()
     function findVoteButton(p, dir) { const c = p.querySelector('.vote, .voting, .score') || p; for (const b of c.querySelectorAll('a[data-direction], button, [class*="vote"]')) { const dd = b.getAttribute('data-direction'); if (dd === dir) return b; const cls = (b.getAttribute('class') || '').toLowerCase(); if (cls.includes('count') || cls.includes('score')) continue; if (dir === 'up' && cls.includes('up') && !cls.includes('down')) return b; if (dir === 'down' && cls.includes('down') && !cls.includes('up')) return b; } return null; }
@@ -574,20 +601,50 @@
     // the external URL from the DOM — it fell through to the API cache (which was
     // itself broken under MV3). Now we check div[href] first, which is synchronous
     // and works for every post without any API call.
+    // v1.1.8 (0.4.0 port, 28 Nov 2026 scored.co skin): .preview-parent[href] and
+    // [class*="flLuNk"][href] are GONE on GAW (0 matches on the live 29 Nov
+    // homepage). Tweet posts now put the status id on div.tweet[data-tweet].
+    // Article posts put the URL on a.content-excerpt anchor
+    // (.content.link a[href^="http"]). Rumble uses .video-container[data-src].
+    // Image posts use img[data-src] pointing at media.scored.co/post/…. The old
+    // preview-parent path is kept as a fallback for the patriots.win desktop
+    // React card, and the API cache last.
+    function isSiteHost(h) {
+        if (!h) return true;
+        return h.includes('greatawakening.win') || h.includes('patriots.win') || h.includes('scored.co') || h.includes('twitter.com/share') || h.includes('facebook.com/sharer') || h.includes('reddit.com/submit') || h.includes('pinterest.com/pin') || h.startsWith('whatsapp:');
+    }
     function getPostExternalUrl(p) {
         if (!p) return null;
         const dl = p.getAttribute('data-link');
-        if (dl && dl.startsWith('http') && !dl.includes('greatawakening.win') && !dl.includes('patriots.win') && !dl.includes('scored.co')) return dl;
-        // PRIMARY (current skin): the external URL is on a <div href> — .preview-parent
-        // and .flLuNk both carry it. Check these BEFORE the <a> tag fallbacks.
+        if (dl && dl.startsWith('http') && !isSiteHost(dl)) return dl;
+        const tw = p.querySelector('div.tweet[data-tweet], [data-tweet]');
+        if (tw) {
+            const tid = (tw.getAttribute('data-tweet') || '').trim();
+            if (/^\d{5,}$/.test(tid)) return 'https://twitter.com/i/status/' + tid;
+        }
+        const excerpt = p.querySelector('.content.link a[href^="http"], .content .excerpt a[href^="http"], .content a[href^="http"]');
+        if (excerpt) {
+            const h = excerpt.getAttribute('href');
+            if (h && h.startsWith('http') && !isSiteHost(h)) return h;
+        }
+        const vid = p.querySelector('.video-container[data-src], [data-src*="rumble.com"]');
+        if (vid) {
+            const h = vid.getAttribute('data-src');
+            if (h && h.startsWith('http')) return h;
+        }
+        const dimg = p.querySelector('.content img[data-src], .content img[src*="media.scored.co/post/"]');
+        if (dimg) {
+            const h = dimg.getAttribute('data-src') || dimg.getAttribute('src');
+            if (h && h.startsWith('http') && h.includes('media.scored.co/post/')) return h;
+        }
+        // Previous skin (patriots.win desktop React card) still uses these.
         const divHref = p.querySelector('.preview-parent[href^="http"], [class*="flLuNk"][href^="http"]');
         if (divHref) {
             const h = divHref.getAttribute('href');
-            if (h && !h.includes('greatawakening.win') && !h.includes('patriots.win') && !h.includes('scored.co')) return h;
+            if (h && !isSiteHost(h)) return h;
         }
-        // Fallback: old-skin <a> tags (harmless if current skin doesn't use them)
         const tl = p.querySelector('.title a[href^="http"], a.title[href^="http"]');
-        if (tl) { const h = tl.getAttribute('href'); if (h && !h.includes('greatawakening.win') && !h.includes('patriots.win') && !h.includes('scored.co')) return h; }
+        if (tl) { const h = tl.getAttribute('href'); if (h && !isSiteHost(h)) return h; }
         const uuid = getPostUUID(p);
         const cached = uuid ? STATE.postLinkCache.get(uuid) : null;
         if (cached && cached.link) return cached.link;
@@ -701,7 +758,7 @@
     // =========================================================================
     // FETCHERS
     // =========================================================================
-    function fetchComments(nid) { if (!nid) return Promise.resolve([]); if (STATE.commentCache.has(nid)) return Promise.resolve(STATE.commentCache.get(nid)); return dedupedFetch('c:' + nid, () => new Promise(r => { GM_xmlhttpRequest({ method: 'GET', url: SITE.commentsApi(nid), timeout: NET.COMMENTS_TIMEOUT, onload: (res) => { try { const d = JSON.parse(res.responseText); if (d.comments?.length) { const p = d.comments.filter(c => !c.is_deleted && !c.is_removed && c.raw_content).sort((a, b) => (b.score||0) - (a.score||0)).slice(0, 14).map(c => { let b2 = (c.raw_content||'').replace(/\s+/g, ' ').trim(); const w = b2.split(/\s+/).length; if (w > 120) b2 = b2.split(/\s+/).slice(0, 120).join(' ') + '...'; return { author: c.author||'anon', score: c.score||0, body: b2, wordCount: Math.min(w, 120), isNested: c.comment_parent_id !== 0 }; }).filter(c => c.body.length > 5); STATE.commentCache.set(nid, p); lruTrim(STATE.commentCache, CACHE_LIMITS.comments); r(p); } else { STATE.commentCache.set(nid, []); r([]); } } catch { STATE.commentCache.set(nid, []); r([]); } }, onerror: () => { STATE.commentCache.set(nid, []); r([]); }, ontimeout: () => { STATE.commentCache.set(nid, []); r([]); } }); })); }
+    function fetchComments(nid) { if (!nid) return Promise.resolve([]); if (STATE.commentCache.has(nid)) return Promise.resolve(STATE.commentCache.get(nid)); return dedupedFetch('c:' + nid, () => new Promise(r => { GM_xmlhttpRequest({ method: 'GET', url: SITE.commentsApi(nid), timeout: NET.COMMENTS_TIMEOUT, onload: (res) => { try { const d = JSON.parse(res.responseText); if (d.comments?.length) { const p = d.comments.filter(c => !c.is_deleted && !c.is_removed && c.raw_content).sort((a, b) => (b.score||0) - (a.score||0)).slice(0, 20).map(c => { let b2 = (c.raw_content||'').replace(/\s+/g, ' ').trim(); const w = b2.split(/\s+/).length; if (w > 120) b2 = b2.split(/\s+/).slice(0, 120).join(' ') + '...'; return { author: c.author||'anon', score: c.score||0, body: b2, wordCount: Math.min(w, 120), isNested: c.comment_parent_id !== 0 }; }).filter(c => c.body.length > 5); STATE.commentCache.set(nid, p); lruTrim(STATE.commentCache, CACHE_LIMITS.comments); r(p); } else { STATE.commentCache.set(nid, []); r([]); } } catch { STATE.commentCache.set(nid, []); r([]); } }, onerror: () => { STATE.commentCache.set(nid, []); r([]); }, ontimeout: () => { STATE.commentCache.set(nid, []); r([]); } }); })); }
 
     // fetchTweetFrom / fetchTweet — added a vxtwitter.com fallback endpoint
     // (same fxtwitter-compatible API shape) for when the primary fxtwitter.com
@@ -726,7 +783,29 @@
         });
     }
 
-    async function fetchOG(url) { if (STATE.linkCache.has(url)) return STATE.linkCache.get(url); return dedupedFetch('og:' + url, async () => { const r = await apiCall(url); if (!r.ok) { STATE.linkCache.set(url, { error: true }); return { error: true }; } try { const doc = new DOMParser().parseFromString(r.text, 'text/html'); const og = { title: doc.querySelector('meta[property="og:title"]')?.content || doc.querySelector('title')?.textContent || '', desc: doc.querySelector('meta[property="og:description"]')?.content || '', image: doc.querySelector('meta[property="og:image"]')?.content || '', body: '', wordCount: 0 }; const sels = ['article', '[itemprop="articleBody"]', '.article-body', '.article-content', '.post-content', '.entry-content', '[role="main"]', 'main']; let ce = null; for (const s of sels) { ce = doc.querySelector(s); if (ce?.textContent.trim().length > 200) break; } const src = ce || doc.body; if (src) { src.querySelectorAll('script,style,nav,footer,aside,form,header,.ad,.sidebar,.comments').forEach(e => e.remove()); const ps = []; src.querySelectorAll('p').forEach(p => { const t = p.textContent.trim(); if (t.length >= 25) ps.push(t); }); let acc = ''; for (const p of ps) { acc += p + '\n\n'; if (acc.split(/\s+/).length >= 300) break; } og.body = acc.trim(); og.wordCount = acc.split(/\s+/).filter(Boolean).length; } STATE.linkCache.set(url, og); lruTrim(STATE.linkCache, CACHE_LIMITS.links); return og; } catch (e) { STATE.linkCache.set(url, { error: true }); return { error: true }; } }); }
+    // fetchOG — v1.1.8 (t3674u): the relay's classifyPreviewResponse now tags
+    // every response with kind. Binary bodies (image/*, pdf, octet-stream,
+    // video, audio, gzip) were being text-decoded into replacement chars and
+    // random CJK — the hover-zoom garbage. Here: an image URL renders as an
+    // img of the URL; binary/garbage shows "Preview unavailable" (never the
+    // decoded bytes); html DOM-parses exactly as before; plain text/json
+    // becomes the readable body text. No kind (pre-upgrade relay) = old path.
+    async function fetchOG(url) {
+        if (STATE.linkCache.has(url)) return STATE.linkCache.get(url);
+        return dedupedFetch('og:' + url, async () => {
+            const r = await apiCall(url);
+            if (!r.ok) { STATE.linkCache.set(url, { error: true }); return { error: true }; }
+            if (r.kind === 'image') { const og = { title: url.replace(/^https?:\/\//, '').split('/')[0], desc: '', image: url, body: '', wordCount: 0 }; STATE.linkCache.set(url, og); lruTrim(STATE.linkCache, CACHE_LIMITS.links); return og; }
+            if (r.kind === 'binary' || r.kind === 'garbage') { STATE.linkCache.set(url, { error: true }); return { error: true }; }
+            if (r.kind && r.kind !== 'html') {
+                const bodyText = (r.text || '').trim();
+                if (!bodyText) { STATE.linkCache.set(url, { error: true }); return { error: true }; }
+                const og = { title: '', desc: '', image: '', body: bodyText, wordCount: bodyText.split(/\s+/).filter(Boolean).length };
+                STATE.linkCache.set(url, og); lruTrim(STATE.linkCache, CACHE_LIMITS.links); return og;
+            }
+            try { const doc = new DOMParser().parseFromString(r.text, 'text/html'); const og = { title: doc.querySelector('meta[property="og:title"]')?.content || doc.querySelector('title')?.textContent || '', desc: doc.querySelector('meta[property="og:description"]')?.content || '', image: doc.querySelector('meta[property="og:image"]')?.content || '', body: '', wordCount: 0 }; const sels = ['article', '[itemprop="articleBody"]', '.article-body', '.article-content', '.post-content', '.entry-content', '[role="main"]', 'main']; let ce = null; for (const s of sels) { ce = doc.querySelector(s); if (ce?.textContent.trim().length > 200) break; } const src = ce || doc.body; if (src) { src.querySelectorAll('script,style,nav,footer,aside,form,header,.ad,.sidebar,.comments').forEach(e => e.remove()); const ps = []; src.querySelectorAll('p').forEach(p => { const t = p.textContent.trim(); if (t.length >= 25) ps.push(t); }); let acc = ''; for (const p of ps) { acc += p + '\n\n'; if (acc.split(/\s+/).length >= 300) break; } og.body = acc.trim(); og.wordCount = acc.split(/\s+/).filter(Boolean).length; } STATE.linkCache.set(url, og); lruTrim(STATE.linkCache, CACHE_LIMITS.links); return og; } catch (e) { STATE.linkCache.set(url, { error: true }); return { error: true }; }
+        });
+    }
     async function fetchUser(username) { if (STATE.userCache.has(username)) return STATE.userCache.get(username); return dedupedFetch('u:' + username, async () => { const r = await apiCall(SITE.userApi(username), { timeout: NET.USER_TIMEOUT, json: true }); if (!r.ok) { STATE.userCache.set(username, { error: true }); return { error: true }; } try { const d = JSON.parse(r.text); if (d?.users?.[0]) { const u = d.users[0]; const ud = { username: u.username, created: u.created, postKarma: u.post_score||0, commentKarma: u.comment_score||0, isAdmin: u.is_admin, isSuspended: u.is_suspended, moderates: u.moderates||[], error: false, activity: null }; try { const pr = await apiCall(SITE.userPostsApi(username), { timeout: NET.USER_TIMEOUT, json: true }); if (pr.ok) { const pd = JSON.parse(pr.text); if (pd.posts?.length > 1) { const ts = pd.posts.map(p => p.created).filter(Boolean).sort((a,b) => b-a); if (ts.length > 1) { const iv = []; for (let i = 0; i < ts.length-1; i++) iv.push(ts[i]-ts[i+1]); const avg = iv.reduce((a,b) => a+b, 0) / iv.length; ud.activity = { lastPost: new Date(ts[0]*1000).toLocaleDateString('en-US',{month:'short',day:'numeric'}), middlePost: new Date(ts[Math.floor(ts.length/2)]*1000).toLocaleDateString('en-US',{month:'short',day:'numeric'}), avgIntervalHours: Math.round(avg/3600), postCount: ts.length }; } } } } catch {} STATE.userCache.set(username, ud); lruTrim(STATE.userCache, CACHE_LIMITS.users); return ud; } } catch {} STATE.userCache.set(username, { error: true }); return { error: true }; }); }
 
     // preloadImage — added a fallback-to-original-src retry: if the hi-res
@@ -764,11 +843,14 @@
         // (_wantHide) and must NOT null currentKey. Post-fetch re-show depends on
         // currentKey surviving the await. v1.1.0 lost it to 450ms grace; v1.1.1
         // lost it to a re-armed hide timer racing re-show.
-        _pointerOverBox: false, _docBound: false, _loadingKey: null, _wantHide: false,
+        _pointerOverBox: false, _docBound: false, _loadingKey: null, _wantHide: false, _userPinned: false,
         bindDocument() {
             if (this._docBound) return;
             this._docBound = true;
             document.addEventListener('mouseover', e => this._onOver(e));
+            // v1.1.7: global pointer position — powers the pin-abandon rule
+            // (Commander directive: a zoom box MUST die when the mouse moves away).
+            document.addEventListener('mousemove', e => { STATE._mx = e.clientX; STATE._my = e.clientY; }, { passive: true });
             document.addEventListener('mouseout', e => {
                 if (STATE.hoverPinned) return;
                 const rt = e.relatedTarget;
@@ -801,6 +883,8 @@
             this.box.addEventListener('click', e => {
                 if (e.target.closest('.pe-hover-action')) return;
                 STATE.hoverPinned = !STATE.hoverPinned;
+                this._userPinned = STATE.hoverPinned;
+                this._pinAbandonSince = null;
                 this.box.classList.toggle('pe-pinned', STATE.hoverPinned);
                 if (STATE.hoverPinned) this._wantHide = false;
                 showSnack(STATE.hoverPinned ? '📌 Pinned' : 'Unpinned', 'info');
@@ -842,13 +926,38 @@
                         return;
                     }
                     if (!this.box || !this.box.classList.contains('pe-visible')) return;
+                    // v1.1.7 PIN-ABANDON: a pinned box is kept only while the
+                    // pointer is in or near it (>150px away, continuously, for
+                    // >3.5s = abandoned → unpin + dismiss). Covers tweet
+                    // auto-pin, accidental clicks and SPACE.
+                    if (STATE.hoverPinned && this.box) {
+                        const mx = STATE._mx, my = STATE._my;
+                        // NOTE: _pointerOverBox deliberately NOT consulted — it can latch
+                        // stale; the 150px distance already covers on/near-box.
+                        if (typeof mx === 'number') {
+                            const r = this.box.getBoundingClientRect();
+                            const dx = Math.max(r.left - mx, 0, mx - r.right);
+                            const dy = Math.max(r.top - my, 0, my - r.bottom);
+                            if (Math.hypot(dx, dy) > 150) {
+                                if (!this._pinAbandonSince) this._pinAbandonSince = Date.now();
+                                else if (Date.now() - this._pinAbandonSince > 3500) {
+                                    if (CONFIG.debugMode) console.log('[PE] pin-abandon: dismissing pinned box');
+                                    STATE.hoverPinned = false; this._userPinned = false;
+                                    this.box.classList.remove('pe-pinned');
+                                    this._pinAbandonSince = null;
+                                    this.hide(true);
+                                    return;
+                                }
+                            } else this._pinAbandonSince = null;
+                        }
+                    }
                     if (STATE.hoverPinned) return;
                     if (this._pointerOverBox) return;
                     if (STATE.currentVideo && !STATE.currentVideo.isConnected) STATE.currentVideo = null; // dead video ref was freeze-locking hide
                     if (STATE.currentVideo && !STATE.currentVideo.paused) return;   // genuinely watching: keep
                     if (this._loadingKey && this._pointerStillEngaged()) return;
                     if (!this._pointerStillEngaged()) this.hide(true);
-                } catch {}
+                } catch (e) { if (CONFIG.debugMode) console.log('[PE] wd-err', e && e.message); }
             }, 1200);
         },
         // Soft self-heal: recreate orphaned box without wiping currentKey/load state.
@@ -859,6 +968,10 @@
             this.init();
         },
         async _onOver(e) {
+            // v1.1.7: mouseover fires on every element change — a second, more
+            // reliable pointer-position source for the pin-abandon rule (mousemove
+            // alone can stall when the renderer drops single events).
+            STATE._mx = e.clientX; STATE._my = e.clientY;
             if (!CONFIG.hoverZoom || STATE.hoverPinned) return;
             this.ensureBox();
             // Ignore mouseovers inside the box so vote/video/scroll don't re-arm hide.
@@ -880,7 +993,14 @@
             if (this._pointerOverBox) return true;
             try {
                 if (this._anchorEl && this._anchorEl.matches && this._anchorEl.matches(':hover')) return true;
-                if (STATE.hoveredPostEl && STATE.hoveredPostEl.matches && STATE.hoveredPostEl.matches(':hover')) return true;
+                // v1.1.6 FIX (stuck box): hoveredPostEl is the GLOBAL last post the
+                // pointer crossed, never cleared — so resting the cursor on ANY feed
+                // post counted as "engaged" for ANY visible box, blinding the
+                // watchdog and cancelling leave-intent in _afterLoad. Only the
+                // box's OWN post counts now.
+                const hp = STATE.hoveredPostEl;
+                const ownPost = this._anchorEl && this._anchorEl.closest ? this._anchorEl.closest('.post') : null;
+                if (hp && hp.matches && hp.matches(':hover') && hp === ownPost) return true;
             } catch {}
             return false;
         },
@@ -931,15 +1051,47 @@
         },
         async resolveTarget(t) {
             const postEl = t.closest('.post'); if (postEl) STATE.hoveredPostEl = postEl;
+            const link = t.closest('[href]'); const src = t.getAttribute?.('src');
             // COMMANDER DIRECTIVE 2026-07-22: hover-zoom fires ONLY on post
             // thumbnails (.thumb), nowhere else. Every link-based hover path
             // (titles, comment counts, user cards, external article previews,
             // tweets resolved from anchors) is disabled. Hover the thumbnail
             // image to get the zoom; hover anything else and nothing happens.
-            if (!t.closest('.thumb')) return null;
-            const link = t.closest('[href]'); const src = t.getAttribute?.('src');
-            if (link) { const h = link.getAttribute('href')||''; const um = h.match(RE.USER_LINK); if (um && um[1] !== 'me') return { type: TT.USER, username: um[1], key: 'user:' + um[1] }; }
+            // RESTORED 2026-10-28 (Commander request): comment-count links rejoin
+            // .thumb as the only two hover triggers — the 2026-07-22 thumbnail-only
+            // directive amputated this path (code below was already dead).
+            // v1.1.8 (0.4.0 port): the comment-count link lives OUTSIDE .thumb, so
+            // it is checked BEFORE the thumbnails-only gate (replaces the old
+            // _isCommentLink gate carve-out), and username links move before the
+            // gate too — yielding to GAW ModTools when it is present (both
+            // extensions otherwise stack a card on the same /u/ anchor).
             if (link) { const lt = (t.textContent||'').trim().toLowerCase(); const ft = (link.textContent||'').trim().toLowerCase(); const h = link.getAttribute('href')||''; if ((RE.COMMENT_TEXT.test(lt) || RE.COMMENT_TEXT.test(ft)) && h.includes('/p/')) { let nid = postEl ? getNumericPostId(postEl) : null; if (!nid) { const um = h.match(/\/p\/([a-zA-Z0-9]+)/); if (um) nid = STATE.uuidToIdMap.get(um[1]) || await fetchNumericIdForUuid(um[1]); } if (nid) return { type: TT.COMMENTS, numericId: nid, key: 'comments:' + nid }; } }
+            const _modtoolsPresent = !!(document.getElementById('gam-tooltip') || window.__GAM_MT_LOADED);
+            if (link) {
+                const h = link.getAttribute('href')||'';
+                const um = h.match(RE.USER_LINK);
+                if (um && um[1] !== 'me') {
+                    if (_modtoolsPresent) return null; // yield to Modtools
+                    return { type: TT.USER, username: um[1], key: 'user:' + um[1] };
+                }
+            }
+            // v0.2.1 COMMANDER DIRECTIVE: image/link/tweet hover-zoom fires
+            // ONLY on post thumbnails (.thumb). Titles / external previews —
+            // nothing happens. Comments + usernames are exempted above.
+            if (!t.closest('.thumb')) return null;
+            // v1.1.8 (0.4.0 port): the 28 Nov skin does not wrap the thumb <img>
+            // in an anchor and no longer has .preview-parent[href]. Resolve the
+            // tweet/link/image from the post card itself (data-tweet, excerpt
+            // href, video data-src, or API cache) BEFORE falling through to a
+            // raw zoom of the tiny media.scored.co/preview PNG.
+            if (postEl) {
+                const eu0 = getPostExternalUrl(postEl);
+                if (eu0) {
+                    if (eu0.includes('twitter.com') || eu0.includes('x.com')) { const tid = extractTweetId(eu0); if (tid) return { type: TT.TWEET, url: eu0, key: 'tweet:' + tid }; }
+                    if (isImgUrl(eu0) && eu0.includes('media.scored.co/post/')) return { type: TT.IMG, url: getHiResUrl(eu0), fallbackUrl: eu0, key: 'img:' + eu0 };
+                    return { type: TT.LINK, url: eu0, key: 'link:' + eu0 };
+                }
+            }
             if (link) { const h = link.getAttribute('href')||''; if (h.includes('twitter.com') || h.includes('x.com')) { const tid = extractTweetId(h); if (tid) return { type: TT.TWEET, url: h, key: 'tweet:' + tid }; } if (isImgUrl(h) && !(t.tagName === 'IMG' && t.width > 425)) return { type: TT.IMG, url: getHiResUrl(h), fallbackUrl: h, key: 'img:' + h }; if (h.startsWith('http') && !h.includes('patriots.win') && !h.includes('scored.co') && !h.includes('greatawakening.win')) return { type: TT.LINK, url: h, key: 'link:' + h }; }
             // FIX: the current site skin never puts the real external URL on any
             // in-post anchor (confirmed live) — every internal-href hover (title,
@@ -1008,7 +1160,7 @@
             this.ensureBox();
             const box = this.box, key = target.key;
             clearTimeout(this._hideTimer);
-            STATE.currentVideo = null; STATE.hoverPinned = false;
+            STATE.currentVideo = null; STATE.hoverPinned = false; this._userPinned = false;
             box.innerHTML = ''; box.classList.remove('pe-visible', 'pe-hiding', 'pe-pinned');
             const actionBar = `<div class="pe-hover-actions"><button class="pe-hover-action pe-hvote-up" data-action="voteup">▲</button><button class="pe-hover-action pe-hvote-dn" data-action="votedown">▼</button><span class="pe-hover-sep"></span><button class="pe-hover-action" data-action="read">•</button><button class="pe-hover-action" data-action="copy">📋</button><button class="pe-hover-action" data-action="open">↗</button></div>`;
             if (target.type === TT.IMG) {
@@ -1037,9 +1189,13 @@
                     if (vid) {
                         STATE.currentVideo = vid;
                         // Auto-pin only after content paints (never during load).
-                        if (!STATE.hoverPinned) { STATE.hoverPinned = true; box.classList.add('pe-pinned'); }
+                        if (!STATE.hoverPinned) { STATE.hoverPinned = true; this._userPinned = false; this._pinAbandonSince = null; box.classList.add('pe-pinned'); }
                         vid.addEventListener('play', () => { STATE.currentVideo = vid; });
-                        vid.addEventListener('ended', () => { STATE.currentVideo = null; });
+                        // v1.1.6 FIX (stuck box): an auto-pinned tweet used to stay
+                        // pinned forever after its video ended — moving the mouse
+                        // does nothing to a pinned box. Only a pin the user made
+                        // themselves survives the video now.
+                        vid.addEventListener('ended', () => { STATE.currentVideo = null; if (STATE.hoverPinned && !this._userPinned) { STATE.hoverPinned = false; box.classList.remove('pe-pinned'); } });
                     }
                 } else if (c === null) {
                     box.innerHTML = '<span class="pe-hz-warn">Tweet unavailable</span>'; this.reveal();
@@ -1409,7 +1565,7 @@
    which change on every deploy and would break silently. */
 .google-ad,.googleAd,.google-sponsored-links,.sponsored.ad,.ad-unit.google-ad,.fullSizeAd{display:none!important}
 /* Also hide the ad-tracking pixel div (positioned offscreen, no content) */
-div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no-side .sidebar{display:none!important}body.pe-no-side .main,body.pe-no-side main{max-width:100%!important}.pe-nav-highlight{outline:2px solid ${C.ACCENT}!important;outline-offset:2px}.pe-flash-up{animation:pe-anim-up .4s ease-out}.pe-flash-dn{animation:pe-anim-dn .4s ease-out}@keyframes pe-anim-up{0%{box-shadow:inset 3px 0 0 ${C.GREEN}}to{box-shadow:none}}@keyframes pe-anim-dn{0%{box-shadow:inset 3px 0 0 ${C.RED}}to{box-shadow:none}}.pe-vote-indicator{font-size:14px;font-weight:700;margin-left:4px}.pe-spinner{width:16px;height:16px;border:2px solid ${C.BORDER};border-top-color:${C.ACCENT};border-radius:50%;animation:pe-spin .8s linear infinite;display:inline-block;margin-right:8px}@keyframes pe-spin{to{transform:rotate(360deg)}}#pe-status-bar{position:fixed;bottom:12px;right:16px;z-index:99999999;display:flex;align-items:center;gap:6px;background:${C.BG};border:1px solid ${C.BORDER};padding:4px 10px;border-radius:20px;font:11px -apple-system,system-ui,sans-serif;color:${C.TEXT2};box-shadow:0 4px 20px rgba(0,0,0,.5)}.pe-pill-brand{font-weight:700;color:${C.ACCENT};font-size:10px}.pe-pill-sep{width:1px;height:14px;background:${C.BORDER}}.pe-pill-stat b{color:${C.TEXT}}.pe-session-stat{color:${C.TEXT3};font-size:9px}.pe-pill-btn{background:0 0;border:none;color:${C.TEXT2};padding:4px 6px;border-radius:4px;cursor:pointer;font-size:11px}.pe-pill-btn:hover{background:${C.BG2};color:${C.TEXT}}.pe-btn-post{background:${C.GREEN}!important;color:#fff!important;font-weight:700}.pe-btn-debug{background:${C.WARN}!important;color:#000!important;font-weight:700}.pe-bar-badge{background:rgba(255,159,10,.15);color:${C.WARN};padding:1px 5px;border-radius:8px;font-size:8px;font-weight:700}.pe-bar-kw{background:rgba(74,158,255,.15);color:${C.ACCENT}}.pe-bar-bl{background:rgba(255,69,58,.15);color:${C.RED}}.pe-active{color:${C.WARN}!important}.pe-snack{position:fixed;bottom:52px;right:16px;z-index:99999999;padding:8px 16px;border-radius:8px;font:12px -apple-system,system-ui,sans-serif;color:#fff;opacity:0;transform:translateY(8px);transition:opacity .2s,transform .2s;pointer-events:auto;box-shadow:0 4px 12px rgba(0,0,0,.4)}.pe-snack-show{opacity:1;transform:translateY(0)}.pe-snack-success{background:${C.GREEN}}.pe-snack-error{background:${C.RED}}.pe-snack-info{background:${C.ACCENT}}.pe-undo-btn{background:rgba(255,255,255,.25);border:1px solid rgba(255,255,255,.4);color:#fff;padding:2px 8px;border-radius:4px;cursor:pointer;font-size:11px;font-weight:700;margin-left:8px}.pe-undo-btn:hover{background:rgba(255,255,255,.4)}#pe-hover-box{position:fixed;z-index:999999;background:${C.BG};border:1px solid ${C.BORDER2};padding:10px;border-radius:10px;pointer-events:auto;color:${C.TEXT};box-shadow:0 8px 32px rgba(0,0,0,.5);font:15px -apple-system,system-ui,sans-serif;max-width:calc(100vw - ${HOVER_MARGIN*2}px);max-height:calc(100vh - ${HOVER_MARGIN*2}px);overflow:auto;opacity:0;transition:opacity .2s ease-in}#pe-hover-box.pe-visible{opacity:1}#pe-hover-box.pe-hiding{opacity:0;transition:opacity .4s ease-out}#pe-hover-box.pe-pinned{border-color:${C.ACCENT};box-shadow:0 0 0 2px ${C.ACCENT}}.pe-hz-error{color:${C.RED};font-size:14px}.pe-hz-warn{color:${C.WARN};font-size:14px}.pe-hz-loading{color:${C.TEXT2};font-size:14px}.pe-hover-actions{display:flex;gap:4px;margin-top:8px;padding-top:8px;border-top:1px solid ${C.BORDER};align-items:center}.pe-hover-action{background:${C.BG2};border:1px solid ${C.BORDER};color:${C.TEXT2};padding:4px 8px;border-radius:4px;cursor:pointer;font-size:12px}.pe-hover-action:hover{background:${C.BG3};color:${C.TEXT}}.pe-hvote-up{color:${C.GREEN}!important;font-weight:700}.pe-hvote-up:hover{background:rgba(52,199,89,.15)!important;border-color:${C.GREEN}}.pe-hvote-dn{color:${C.RED}!important;font-weight:700}.pe-hvote-dn:hover{background:rgba(255,69,58,.15)!important;border-color:${C.RED}}.pe-hover-sep{width:1px;height:16px;background:${C.BORDER};margin:0 2px}.pe-age-badge{font-size:8px;margin-right:6px;vertical-align:middle}.pe-hz-link-card{display:flex;gap:16px;max-width:1000px}.pe-hz-link-img-wrap{flex:0 0 320px}.pe-hz-link-img{width:320px;max-height:240px;object-fit:cover;border-radius:6px}.pe-hz-link-caption{font-size:11px;color:${C.TEXT3};margin-top:4px}.pe-hz-link-content{flex:1;min-width:0}.pe-hz-link-title{font-weight:700;font-size:17px;color:${C.ACCENT};margin-bottom:8px}.pe-hz-link-desc{font-size:14px;color:${C.TEXT2};margin-bottom:8px}.pe-hz-link-body{column-count:3;column-gap:16px;max-height:50vh;overflow-y:auto}.pe-hz-link-body p{font-size:14px;line-height:1.5;color:${C.TEXT};margin:0 0 10px;break-inside:avoid}.pe-hz-tweet{background:#15202b;padding:14px;border-radius:10px;min-width:340px;max-width:520px}.pe-hz-tweet-header{display:flex;align-items:center;gap:10px;margin-bottom:8px}.pe-hz-tweet-avatar{width:40px;height:40px;border-radius:50%}.pe-hz-tweet-name{font-weight:700;font-size:16px;color:#fff}.pe-hz-tweet-handle{font-size:13px;color:#8899a6}.pe-hz-tweet-body{font-size:15px;line-height:1.4;color:#e7e9ea;margin-bottom:6px}.pe-hz-tweet-media{max-width:100%;max-height:420px;border-radius:8px;margin-top:8px}.pe-hz-video-hint{font-size:10px;color:${C.TEXT3};text-align:center;margin-top:4px}.pe-hz-tweet-quote{background:${C.QUOTE_BG};border:1px solid ${C.BORDER2};border-radius:8px;padding:10px;margin-top:10px}.pe-hz-tq-head{display:flex;gap:8px;margin-bottom:4px}.pe-hz-tq-name{font-weight:600;font-size:12px;color:#ccc}.pe-hz-tq-handle{font-size:11px;color:#8899a6}.pe-hz-tq-body{font-size:12px;color:#aab8c2}.pe-hz-comments{min-width:460px;max-width:720px;background:${C.BG3};border-radius:8px;padding:10px;max-height:78vh;overflow-y:auto}.pe-hz-comments-header{display:flex;justify-content:space-between;font-size:12px;font-weight:700;color:${C.ACCENT};margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid ${C.BORDER}}.pe-hz-comments-wc{font-weight:400;color:${C.TEXT3}}.pe-hz-comments-list{list-style:none;margin:0;padding:0}.pe-hz-comment{padding:6px 0;border-bottom:1px solid ${C.BORDER}}.pe-hz-comment:last-child{border-bottom:none}.pe-hz-comment.pe-top{background:rgba(74,158,255,.08);margin:0 -10px;padding:10px;border-radius:6px;border-left:3px solid ${C.ACCENT}}.pe-hz-comment.pe-nested{padding-left:14px;border-left:2px solid ${C.BORDER2};margin-left:10px;opacity:.85}.pe-hz-cmeta{display:flex;gap:8px;margin-bottom:4px;font-size:12px}.pe-hz-cauthor{font-weight:600;color:${C.ACCENT}}.pe-hz-cscore{color:${C.TEXT3}}.pe-hz-cbody{font-size:14px;line-height:1.4;color:${C.TEXT2}}.pe-top .pe-hz-cbody{color:${C.TEXT}}.pe-hz-user{min-width:280px;background:${C.BG3};border-radius:10px;overflow:hidden}.pe-hz-user-head{display:flex;align-items:center;gap:10px;padding:12px;background:linear-gradient(135deg,${C.BG2},${C.BG3})}.pe-hz-user-av{width:40px;height:40px;background:${C.BG};border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:20px}.pe-hz-user-name{font-weight:700;font-size:15px;color:${C.TEXT}}.pe-hz-user-badges{display:flex;gap:3px;margin-top:2px}.pe-badge-admin,.pe-badge-mod,.pe-badge-susp{font-size:8px;font-weight:700;padding:2px 5px;border-radius:3px}.pe-badge-admin{background:${C.RED};color:#fff}.pe-badge-mod{background:${C.GREEN};color:#fff}.pe-badge-susp{background:${C.WARN};color:#000}.pe-hz-user-stats{display:flex;padding:10px;gap:6px}.pe-hz-ustat{flex:1;text-align:center;padding:8px;background:${C.BG};border-radius:6px}.pe-hz-ustat b{display:block;font-size:15px;color:${C.ACCENT}}.pe-hz-ustat span{font-size:9px;color:${C.TEXT3};text-transform:uppercase}.pe-hz-user-activity{padding:10px;border-top:1px solid ${C.BORDER}}.pe-hz-ua-title{font-size:10px;font-weight:700;color:${C.TEXT3};margin-bottom:6px}.pe-hz-ua-list{margin:0;padding:0;list-style:none;font-size:12px}.pe-hz-ua-list li{display:flex;justify-content:space-between;padding:2px 0}.pe-hz-ua-list span{color:${C.TEXT3}}.pe-hz-ua-list b{color:${C.ACCENT}}#pe-settings-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:99999998;opacity:0;transition:opacity .2s}#pe-settings-panel{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%) scale(.95);z-index:99999999;width:min(360px,90vw);background:${C.BG};border:1px solid ${C.BORDER2};border-radius:12px;font:13px -apple-system,system-ui,sans-serif;color:${C.TEXT};opacity:0;transition:all .2s;max-height:min(90vh,800px);overflow-y:auto;scrollbar-width:none;-ms-overflow-style:none}#pe-settings-panel::-webkit-scrollbar{display:none}.pe-set-header{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid ${C.BORDER}}.pe-set-title{font-weight:700}.pe-set-header button{background:0 0;border:none;color:${C.TEXT3};font-size:18px;cursor:pointer}.pe-set-body{padding:12px 16px}.pe-set-toggle{display:flex;align-items:center;gap:8px;padding:5px 0;cursor:pointer;font-size:11px}.pe-set-toggle input{width:32px;height:16px;appearance:none;background:${C.BG2};border-radius:8px;position:relative;cursor:pointer}.pe-set-toggle input::after{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;background:${C.TEXT2};border-radius:50%;transition:all .15s}.pe-set-toggle input:checked{background:${C.ACCENT}}.pe-set-toggle input:checked::after{left:18px;background:#fff}.pe-set-hours{display:flex;align-items:center;gap:4px;padding:8px 0;font-size:11px;flex-wrap:wrap}.pe-hr-btn{background:${C.BG3};border:1px solid ${C.BORDER};color:${C.TEXT2};padding:2px 6px;border-radius:4px;cursor:pointer;font-size:9px}.pe-hr-btn.active{background:${C.ACCENT};border-color:${C.ACCENT};color:#fff}.pe-set-field label{font-size:10px;color:${C.TEXT2};font-weight:600}.pe-set-data-row{display:flex;gap:6px;margin-bottom:6px}.pe-data-btn{flex:1;background:${C.BG3};border:1px solid ${C.BORDER};color:${C.TEXT2};padding:6px;border-radius:4px;cursor:pointer;font-size:10px;font-weight:600;text-align:center}.pe-data-btn:hover{background:${C.BG2};color:${C.TEXT}}#pe-help-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:99999998;opacity:0;transition:opacity .2s}#pe-help-overlay{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%) scale(.95);z-index:99999999;width:480px;background:${C.BG};border:1px solid ${C.BORDER2};border-radius:12px;font:13px -apple-system,system-ui,sans-serif;color:${C.TEXT};opacity:0;transition:all .2s;max-height:85vh;overflow-y:auto}.pe-help-header{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid ${C.BORDER};font-weight:700;color:${C.ACCENT}}.pe-help-header button{background:0 0;border:none;color:${C.TEXT3};font-size:18px;cursor:pointer}.pe-help-body{padding:12px 16px}.pe-help-section{margin-bottom:12px}.pe-help-section h3{font-size:11px;color:${C.ACCENT};text-transform:uppercase;margin:0 0 6px;letter-spacing:1px}.pe-help-row{display:flex;align-items:center;gap:10px;padding:3px 0;font-size:12px;color:${C.TEXT2}}.pe-help-row kbd{display:inline-block;background:${C.BG3};border:1px solid ${C.BORDER2};border-radius:3px;padding:1px 6px;font-family:monospace;font-size:11px;color:${C.TEXT};min-width:24px;text-align:center}.pe-help-footer{font-size:9px;color:${C.TEXT3};margin-top:10px;padding-top:8px;border-top:1px solid ${C.BORDER};line-height:1.5}`; document.head.appendChild(s); }
+div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no-side .sidebar{display:none!important}body.pe-no-side .main,body.pe-no-side main{max-width:100%!important}.pe-nav-highlight{outline:2px solid ${C.ACCENT}!important;outline-offset:2px}.pe-flash-up{animation:pe-anim-up .4s ease-out}.pe-flash-dn{animation:pe-anim-dn .4s ease-out}@keyframes pe-anim-up{0%{box-shadow:inset 3px 0 0 ${C.GREEN}}to{box-shadow:none}}@keyframes pe-anim-dn{0%{box-shadow:inset 3px 0 0 ${C.RED}}to{box-shadow:none}}.pe-vote-indicator{font-size:14px;font-weight:700;margin-left:4px}.pe-spinner{width:16px;height:16px;border:2px solid ${C.BORDER};border-top-color:${C.ACCENT};border-radius:50%;animation:pe-spin .8s linear infinite;display:inline-block;margin-right:8px}@keyframes pe-spin{to{transform:rotate(360deg)}}#pe-status-bar{position:fixed;bottom:12px;right:16px;z-index:99999999;display:flex;align-items:center;gap:6px;background:${C.BG};border:1px solid ${C.BORDER};padding:4px 10px;border-radius:20px;font:11px -apple-system,system-ui,sans-serif;color:${C.TEXT2};box-shadow:0 4px 20px rgba(0,0,0,.5)}.pe-pill-brand{font-weight:700;color:${C.ACCENT};font-size:10px}.pe-pill-sep{width:1px;height:14px;background:${C.BORDER}}.pe-pill-stat b{color:${C.TEXT}}.pe-session-stat{color:${C.TEXT3};font-size:9px}.pe-pill-btn{background:0 0;border:none;color:${C.TEXT2};padding:4px 6px;border-radius:4px;cursor:pointer;font-size:11px}.pe-pill-btn:hover{background:${C.BG2};color:${C.TEXT}}.pe-btn-post{background:${C.GREEN}!important;color:#fff!important;font-weight:700}.pe-btn-debug{background:${C.WARN}!important;color:#000!important;font-weight:700}.pe-bar-badge{background:rgba(255,159,10,.15);color:${C.WARN};padding:1px 5px;border-radius:8px;font-size:8px;font-weight:700}.pe-bar-kw{background:rgba(74,158,255,.15);color:${C.ACCENT}}.pe-bar-bl{background:rgba(255,69,58,.15);color:${C.RED}}.pe-active{color:${C.WARN}!important}.pe-snack{position:fixed;bottom:52px;right:16px;z-index:99999999;padding:8px 16px;border-radius:8px;font:12px -apple-system,system-ui,sans-serif;color:#fff;opacity:0;transform:translateY(8px);transition:opacity .2s,transform .2s;pointer-events:auto;box-shadow:0 4px 12px rgba(0,0,0,.4)}.pe-snack-show{opacity:1;transform:translateY(0)}.pe-snack-success{background:${C.GREEN}}.pe-snack-error{background:${C.RED}}.pe-snack-info{background:${C.ACCENT}}.pe-undo-btn{background:rgba(255,255,255,.25);border:1px solid rgba(255,255,255,.4);color:#fff;padding:2px 8px;border-radius:4px;cursor:pointer;font-size:11px;font-weight:700;margin-left:8px}.pe-undo-btn:hover{background:rgba(255,255,255,.4)}#pe-hover-box{position:fixed;z-index:999999;background:${C.BG};border:1px solid ${C.BORDER2};padding:10px;border-radius:10px;pointer-events:none;color:${C.TEXT};box-shadow:0 8px 32px rgba(0,0,0,.5);font:15px -apple-system,system-ui,sans-serif;max-width:calc(100vw - ${HOVER_MARGIN*2}px);max-height:calc(100vh - ${HOVER_MARGIN*2}px);overflow:auto;opacity:0;transition:opacity .2s ease-in}#pe-hover-box.pe-visible{opacity:1;pointer-events:auto}#pe-hover-box.pe-hiding{opacity:0;transition:opacity .4s ease-out}#pe-hover-box.pe-pinned{border-color:${C.ACCENT};box-shadow:0 0 0 2px ${C.ACCENT}}#pe-hover-box.pe-pinned::after{content:'📌 pinned — Esc closes';position:absolute;top:4px;right:6px;background:${C.ACCENT};color:#fff;font:10px/1.4 -apple-system,system-ui,sans-serif;padding:2px 8px;border-radius:8px;pointer-events:none}.pe-hz-error{color:${C.RED};font-size:14px}.pe-hz-warn{color:${C.WARN};font-size:14px}.pe-hz-loading{color:${C.TEXT2};font-size:14px}.pe-hover-actions{display:flex;gap:4px;margin-top:8px;padding-top:8px;border-top:1px solid ${C.BORDER};align-items:center}.pe-hover-action{background:${C.BG2};border:1px solid ${C.BORDER};color:${C.TEXT2};padding:4px 8px;border-radius:4px;cursor:pointer;font-size:12px}.pe-hover-action:hover{background:${C.BG3};color:${C.TEXT}}.pe-hvote-up{color:${C.GREEN}!important;font-weight:700}.pe-hvote-up:hover{background:rgba(52,199,89,.15)!important;border-color:${C.GREEN}}.pe-hvote-dn{color:${C.RED}!important;font-weight:700}.pe-hvote-dn:hover{background:rgba(255,69,58,.15)!important;border-color:${C.RED}}.pe-hover-sep{width:1px;height:16px;background:${C.BORDER};margin:0 2px}.pe-age-badge{font-size:8px;margin-right:6px;vertical-align:middle}.pe-hz-link-card{display:flex;gap:16px;max-width:1000px}.pe-hz-link-img-wrap{flex:0 0 320px}.pe-hz-link-img{width:320px;max-height:240px;object-fit:cover;border-radius:6px}.pe-hz-link-caption{font-size:11px;color:${C.TEXT3};margin-top:4px}.pe-hz-link-content{flex:1;min-width:0}.pe-hz-link-title{font-weight:700;font-size:17px;color:${C.ACCENT};margin-bottom:8px}.pe-hz-link-desc{font-size:14px;color:${C.TEXT2};margin-bottom:8px}.pe-hz-link-body{column-count:3;column-gap:16px;max-height:50vh;overflow-y:auto}.pe-hz-link-body p{font-size:14px;line-height:1.5;color:${C.TEXT};margin:0 0 10px;break-inside:avoid}.pe-hz-tweet{background:#15202b;padding:14px;border-radius:10px;min-width:340px;max-width:520px}.pe-hz-tweet-header{display:flex;align-items:center;gap:10px;margin-bottom:8px}.pe-hz-tweet-avatar{width:40px;height:40px;border-radius:50%}.pe-hz-tweet-name{font-weight:700;font-size:16px;color:#fff}.pe-hz-tweet-handle{font-size:13px;color:#8899a6}.pe-hz-tweet-body{font-size:15px;line-height:1.4;color:#e7e9ea;margin-bottom:6px}.pe-hz-tweet-media{max-width:100%;max-height:420px;border-radius:8px;margin-top:8px}.pe-hz-video-hint{font-size:10px;color:${C.TEXT3};text-align:center;margin-top:4px}.pe-hz-tweet-quote{background:${C.QUOTE_BG};border:1px solid ${C.BORDER2};border-radius:8px;padding:10px;margin-top:10px}.pe-hz-tq-head{display:flex;gap:8px;margin-bottom:4px}.pe-hz-tq-name{font-weight:600;font-size:12px;color:#ccc}.pe-hz-tq-handle{font-size:11px;color:#8899a6}.pe-hz-tq-body{font-size:12px;color:#aab8c2}.pe-hz-comments{min-width:460px;max-width:720px;background:${C.BG3};border-radius:8px;padding:10px;max-height:78vh;overflow-y:auto}.pe-hz-comments-header{display:flex;justify-content:space-between;font-size:12px;font-weight:700;color:${C.ACCENT};margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid ${C.BORDER}}.pe-hz-comments-wc{font-weight:400;color:${C.TEXT3}}.pe-hz-comments-list{list-style:none;margin:0;padding:0}.pe-hz-comment{padding:6px 0;border-bottom:1px solid ${C.BORDER}}.pe-hz-comment:last-child{border-bottom:none}.pe-hz-comment.pe-top{background:rgba(74,158,255,.08);margin:0 -10px;padding:10px;border-radius:6px;border-left:3px solid ${C.ACCENT}}.pe-hz-comment.pe-nested{padding-left:14px;border-left:2px solid ${C.BORDER2};margin-left:10px;opacity:.85}.pe-hz-cmeta{display:flex;gap:8px;margin-bottom:4px;font-size:12px}.pe-hz-cauthor{font-weight:600;color:${C.ACCENT}}.pe-hz-cscore{color:${C.TEXT3}}.pe-hz-cbody{font-size:14px;line-height:1.4;color:${C.TEXT2}}.pe-top .pe-hz-cbody{color:${C.TEXT}}.pe-hz-user{min-width:280px;background:${C.BG3};border-radius:10px;overflow:hidden}.pe-hz-user-head{display:flex;align-items:center;gap:10px;padding:12px;background:linear-gradient(135deg,${C.BG2},${C.BG3})}.pe-hz-user-av{width:40px;height:40px;background:${C.BG};border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:20px}.pe-hz-user-name{font-weight:700;font-size:15px;color:${C.TEXT}}.pe-hz-user-badges{display:flex;gap:3px;margin-top:2px}.pe-badge-admin,.pe-badge-mod,.pe-badge-susp{font-size:8px;font-weight:700;padding:2px 5px;border-radius:3px}.pe-badge-admin{background:${C.RED};color:#fff}.pe-badge-mod{background:${C.GREEN};color:#fff}.pe-badge-susp{background:${C.WARN};color:#000}.pe-hz-user-stats{display:flex;padding:10px;gap:6px}.pe-hz-ustat{flex:1;text-align:center;padding:8px;background:${C.BG};border-radius:6px}.pe-hz-ustat b{display:block;font-size:15px;color:${C.ACCENT}}.pe-hz-ustat span{font-size:9px;color:${C.TEXT3};text-transform:uppercase}.pe-hz-user-activity{padding:10px;border-top:1px solid ${C.BORDER}}.pe-hz-ua-title{font-size:10px;font-weight:700;color:${C.TEXT3};margin-bottom:6px}.pe-hz-ua-list{margin:0;padding:0;list-style:none;font-size:12px}.pe-hz-ua-list li{display:flex;justify-content:space-between;padding:2px 0}.pe-hz-ua-list span{color:${C.TEXT3}}.pe-hz-ua-list b{color:${C.ACCENT}}#pe-settings-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:99999998;opacity:0;transition:opacity .2s}#pe-settings-panel{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%) scale(.95);z-index:99999999;width:min(360px,90vw);background:${C.BG};border:1px solid ${C.BORDER2};border-radius:12px;font:13px -apple-system,system-ui,sans-serif;color:${C.TEXT};opacity:0;transition:all .2s;max-height:min(90vh,800px);overflow-y:auto;scrollbar-width:none;-ms-overflow-style:none}#pe-settings-panel::-webkit-scrollbar{display:none}.pe-set-header{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid ${C.BORDER}}.pe-set-title{font-weight:700}.pe-set-header button{background:0 0;border:none;color:${C.TEXT3};font-size:18px;cursor:pointer}.pe-set-body{padding:12px 16px}.pe-set-toggle{display:flex;align-items:center;gap:8px;padding:5px 0;cursor:pointer;font-size:11px}.pe-set-toggle input{width:32px;height:16px;appearance:none;background:${C.BG2};border-radius:8px;position:relative;cursor:pointer}.pe-set-toggle input::after{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;background:${C.TEXT2};border-radius:50%;transition:all .15s}.pe-set-toggle input:checked{background:${C.ACCENT}}.pe-set-toggle input:checked::after{left:18px;background:#fff}.pe-set-hours{display:flex;align-items:center;gap:4px;padding:8px 0;font-size:11px;flex-wrap:wrap}.pe-hr-btn{background:${C.BG3};border:1px solid ${C.BORDER};color:${C.TEXT2};padding:2px 6px;border-radius:4px;cursor:pointer;font-size:9px}.pe-hr-btn.active{background:${C.ACCENT};border-color:${C.ACCENT};color:#fff}.pe-set-field label{font-size:10px;color:${C.TEXT2};font-weight:600}.pe-set-data-row{display:flex;gap:6px;margin-bottom:6px}.pe-data-btn{flex:1;background:${C.BG3};border:1px solid ${C.BORDER};color:${C.TEXT2};padding:6px;border-radius:4px;cursor:pointer;font-size:10px;font-weight:600;text-align:center}.pe-data-btn:hover{background:${C.BG2};color:${C.TEXT}}#pe-help-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:99999998;opacity:0;transition:opacity .2s}#pe-help-overlay{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%) scale(.95);z-index:99999999;width:480px;background:${C.BG};border:1px solid ${C.BORDER2};border-radius:12px;font:13px -apple-system,system-ui,sans-serif;color:${C.TEXT};opacity:0;transition:all .2s;max-height:85vh;overflow-y:auto}.pe-help-header{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid ${C.BORDER};font-weight:700;color:${C.ACCENT}}.pe-help-header button{background:0 0;border:none;color:${C.TEXT3};font-size:18px;cursor:pointer}.pe-help-body{padding:12px 16px}.pe-help-section{margin-bottom:12px}.pe-help-section h3{font-size:11px;color:${C.ACCENT};text-transform:uppercase;margin:0 0 6px;letter-spacing:1px}.pe-help-row{display:flex;align-items:center;gap:10px;padding:3px 0;font-size:12px;color:${C.TEXT2}}.pe-help-row kbd{display:inline-block;background:${C.BG3};border:1px solid ${C.BORDER2};border-radius:3px;padding:1px 6px;font-family:monospace;font-size:11px;color:${C.TEXT};min-width:24px;text-align:center}.pe-help-footer{font-size:9px;color:${C.TEXT3};margin-top:10px;padding-top:8px;border-top:1px solid ${C.BORDER};line-height:1.5}`; document.head.appendChild(s); }
 
     // =========================================================================
     // INIT
