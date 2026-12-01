@@ -1,0 +1,15 @@
+FAIL  M1a  manifest matches missing "*://*.greatawakening.win/*" (has: ["*://greatawakening.win/*","*://patriots.win/*"])
+FAIL  M1b  no manifest match pattern covers https://www.patriots.win/ (matches: ["*://greatawakening.win/*","*://patriots.win/*"])
+PASS  M1c
+FAIL  P1a  SITE_RE rejects https://www.patriots.win/ (/^https?:\/\/(greatawakening\.win|patriots\.win)\//i)
+PASS  P1b
+PASS  P2
+FAIL  F1  foreign data-pe-engine claim blocked Awesomizer from starting (no #pe-status-bar)
+PASS  F2
+PASS  FX1
+PASS  FX2a
+PASS  FX2b
+PASS  G1
+FAIL  V1  manifest version is 1.1.9, expected 1.1.10
+
+SUMMARY: 8 pass, 5 fail — FAILURES PRESENT
