@@ -1,0 +1,16 @@
+FAIL  P1  click-pinned box stays open past 350ms and 1500ms after pointer leaves (document mouseout + box mouseleave)  [expected-fail pre-change]  -- user-pinned box closed within 350ms of pointer leave: box not pe-visible
+FAIL  P2  SPACE-pinned box sets _userPinned and stays open past 350ms/1500ms after leave  [expected-fail pre-change]  -- SPACE pin is not a USER pin (HOVER._userPinned !== true)
+FAIL  P3  user-pinned box survives document mouseleave; Escape still closes it  [expected-fail pre-change]  -- user-pinned box closed on document mouseleave: box not pe-visible
+PASS  P4  auto-pinned tweet box still closes on pointer leave (force-hide)
+FAIL  S1  status bar removed + recreated renders non-blank HTML (memo reset in createStatusBar)  [expected-fail pre-change]  -- recreated status bar is BLANK (innerHTML="")
+PASS  S2  version stays 1.1.9 in content.js + manifest.json
+FAIL  T1a  teardown removes the window error listener  [expected-fail pre-change]  -- window error listener survived teardown (1 left)
+FAIL  T1b  teardown restores the console.error wrapper  [expected-fail pre-change]  -- console.error wrapper survived teardown
+FAIL  T1c  teardown disconnects the IntersectionObserver and clears seen-timers  [expected-fail pre-change]  -- IntersectionObserver not disconnected by teardown
+FAIL  T1d  teardown restores the XMLHttpRequest send patch  [expected-fail pre-change]  -- XHR send patch survived teardown
+FAIL  T2  teardown -> re-inject: exactly one engine, no error-listener accumulation; double teardown idempotent  [expected-fail pre-change]  -- re-inject left 2 window error listeners (expected 1)
+FAIL  U1  unpinned box-leave hides at the 350ms force-hide timeline, not 1500ms  [expected-fail pre-change]  -- unpinned box still visible 500ms after box-leave (legacy 1500ms soft hide): box still pe-visible
+PASS  A1  virtual clock: pin-abandon (pointer far) dismisses after the 3500ms threshold, not before
+PASS  A2  virtual clock: stale-coords pin-abandon dismisses after the threshold, not before
+
+SUMMARY: 4/14 pass, 10 fail (pre-change RED run; expected failures: 10, unexpected: 0)
