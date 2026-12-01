@@ -725,11 +725,11 @@ t('K1', 'LRU caches respect CACHE_LIMITS under bulk hovers', async () => {
 // ---------------------------------------------------------------------------
 // K2 — second engine load with data-pe-engine=awesomizer must stand down
 // ---------------------------------------------------------------------------
-t('K2', 'second init with data-pe-engine=awesomizer stands down completely', async () => {
+t('K2', 'second init with data-pe-engine=GAW Awesomizer stands down completely (1.1.10 claim-value sync, job-1302)', async () => {
     const h = await boot();
     const D = h.win.__PE_DEBUG__;
     assert(D, 'engine debug/teardown hook missing');
-    assert(h.doc.documentElement.getAttribute('data-pe-engine') === 'awesomizer', 'first engine did not claim');
+    assert(h.doc.documentElement.getAttribute('data-pe-engine') === 'GAW Awesomizer', 'first engine did not claim'); // 1.1.10 claim-value sync (job-1302): distinct claim literal
     const boxBefore = theBox(h);
     assert(boxBefore, 'first engine box missing');
     const intervalsBefore = h.clock.activeIntervals();
@@ -809,10 +809,10 @@ t('K4', 'bad input: hide() with null box, resolveTarget(null), null mutation tar
 // ---------------------------------------------------------------------------
 // V1 — version bump
 // ---------------------------------------------------------------------------
-t('V1', 'version bumped to 1.1.9 in content.js + manifest.json', () => {
-    assert(/const VERSION = '1\.1\.9'/.test(contentSrc), 'content.js VERSION not 1.1.9');
+t('V1', 'version bumped to 1.1.10 in content.js + manifest.json (1.1.10 version-sync, job-1302)', () => {
+    assert(/const VERSION = '1\.1\.10'/.test(contentSrc), 'content.js VERSION not 1.1.10');
     const man = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
-    assert(man.version === '1.1.9', 'manifest version=' + man.version);
+    assert(man.version === '1.1.10', 'manifest version=' + man.version);
 });
 
 // ---------------------------------------------------------------------------

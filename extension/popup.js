@@ -3,7 +3,10 @@
   document.getElementById('version').textContent = 'v' + manifest.version;
 
   const body = document.getElementById('body');
-  const SITE_RE = /^https?:\/\/(greatawakening\.win|patriots\.win)\//i;
+  // v1.1.10: accept any subdomain (www. included) of both hosts — the old
+  // apex-only regex treated a www.patriots.win tab as off-site. Still
+  // anchored so patriots.win.evil.attacker.com cannot match.
+  const SITE_RE = /^https?:\/\/(?:[a-z0-9-]+\.)*(?:greatawakening\.win|patriots\.win)\//i;
 
   function renderNotOnSite() {
     body.innerHTML = `

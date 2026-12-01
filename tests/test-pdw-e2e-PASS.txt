@@ -1,0 +1,35 @@
+[
+  {
+    "claim": "GAW Awesomizer",
+    "bar": true,
+    "barText": "GAW Awesomizer 1.1.10 [PDW]\n24 vis\n4 hid\n28 proc\nPOST\n8h\nS\n?\nM\nDBG",
+    "posts": 28,
+    "host": "www.patriots.win",
+    "peLog": [
+      "[PE] GAW Awesomizer 1.1.10 | www.patriots.win [pdw] | per-site config",
+      "[PE] IDB cleanup: 0 expired",
+      "[PE] V2-STUB identity: (not logged in) on pdw"
+    ]
+  },
+  {
+    "claim": "GAW Awesomizer",
+    "bar": true,
+    "barText": "GAW Awesomizer 1.1.10 [PDW]\n24 vis\n4 hid\n28 proc\nPOST\n8h\nS\n?\nM\nDBG",
+    "posts": 28,
+    "host": "patriots.win",
+    "peLog": [
+      "[PE] GAW Awesomizer 1.1.10 | patriots.win [pdw] | per-site config",
+      "[PE] IDB cleanup: 0 expired",
+      "[PE] V2-STUB identity: (not logged in) on pdw"
+    ]
+  },
+  {
+    "claim": null,
+    "bar": false,
+    "barText": "",
+    "posts": 28,
+    "host": "example.com",
+    "peLog": []
+  }
+]
+E2E-OK: armed on www + apex, inert on unrelated host

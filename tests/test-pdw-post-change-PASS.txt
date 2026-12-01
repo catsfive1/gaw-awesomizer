@@ -1,0 +1,19 @@
+== node --check ==
+OK
+== PDW 1.1.10 suite (run 2, idempotency) ==
+PASS  V1
+
+SUMMARY: 13 pass, 0 fail
+== job-1300 R2 ==
+
+SUMMARY: 14/14 pass, 0 fail (unexpected failures: 0)
+== 119 hover-leak ==
+
+SUMMARY: 16/16 pass, 0 fail (unexpected failures: 0)
+== 118 ==
+
+SUMMARY: 23/23 pass, 0 fail (unexpected failures: 0)
+== helpers ==
+ℹ tests 18
+ℹ pass 18
+ℹ fail 0

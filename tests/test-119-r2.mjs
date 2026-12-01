@@ -634,12 +634,12 @@ t('S1', 'status bar removed + recreated renders non-blank HTML (memo reset in cr
 });
 
 // ---------------------------------------------------------------------------
-// S2 — guard: version stays 1.1.9 (contract: keep manifest version 1.1.9).
+// S2 — guard: version stays in sync (1.1.10 since job-1302; 1.1.9 in job-1300).
 // ---------------------------------------------------------------------------
-t('S2', 'version stays 1.1.9 in content.js + manifest.json', () => {
-    assert(/const VERSION = '1\.1\.9'/.test(contentSrc), 'content.js VERSION not 1.1.9');
+t('S2', 'version stays 1.1.10 in content.js + manifest.json (1.1.10 version-sync, job-1302)', () => {
+    assert(/const VERSION = '1\.1\.10'/.test(contentSrc), 'content.js VERSION not 1.1.10');
     const man = JSON.parse(readFileSync(join(extDir, 'manifest.json'), 'utf8'));
-    assert(man.version === '1.1.9', 'manifest version=' + man.version);
+    assert(man.version === '1.1.10', 'manifest version=' + man.version);
 });
 
 // ---------------------------------------------------------------------------

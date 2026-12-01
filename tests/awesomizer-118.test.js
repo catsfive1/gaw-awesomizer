@@ -347,10 +347,10 @@ t('W2', 'content.js consumes kind: shim passes it, fetchOG branches on it', () =
     assert(/kind\s*===?\s*['"]image['"]/.test(og), 'fetchOG does not branch on kind image');
     assert(/kind\s*===?\s*['"](?:binary|garbage)['"]/.test(og), 'fetchOG does not reject binary/garbage');
 });
-t('W3', 'version bumped to 1.1.9 in content.js + manifest.json (1.1.9 version-sync, job-1295)', () => {
-    assert(/const VERSION = '1\.1\.9'/.test(contentSrc), 'content.js VERSION not 1.1.9');
+t('W3', 'version bumped to 1.1.10 in content.js + manifest.json (1.1.10 version-sync, job-1302)', () => {
+    assert(/const VERSION = '1\.1\.10'/.test(contentSrc), 'content.js VERSION not 1.1.10');
     const man = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
-    assert(man.version === '1.1.9', 'manifest version=' + man.version);
+    assert(man.version === '1.1.10', 'manifest version=' + man.version);
 });
 
 // ---------------------------------------------------------------------------

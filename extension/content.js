@@ -6,22 +6,28 @@
 (async function() {
     'use strict';
 
-    const VERSION = '1.1.9';
+    const VERSION = '1.1.10';
     const SCRIPT_NAME = 'GAW Awesomizer';
+    // v1.1.10: the DOM claim value is DISTINCTLY ours. The 1.1.9 stand-down
+    // honored ANY data-pe-engine value, so a foreign userscript on PDW (FOXY
+    // Mobile age filter, Patriots Eternal) that claims the page first kept
+    // Awesomizer from ever starting. Stand down ONLY when OUR claim is
+    // already present (a second Awesomizer inject); a foreign claim is
+    // overwritten by ours when we start.
+    const ENGINE_CLAIM_ATTR = 'data-pe-engine';
+    const ENGINE_CLAIM_VALUE = 'GAW Awesomizer';
 
     if (window.__PE_INIT) return;
     window.__PE_INIT = true;
 
     // v1.1.9: cross-world duplicate stand-down at LOAD time. window.__PE_INIT
-    // cannot cross isolated worlds, but the DOM claim can: if ANY engine
-    // (including another copy of this one) already claimed this page, this
-    // copy registers nothing at all — no listeners, no observers, no timers,
-    // no second #pe-hover-box. The old code only stood down for a DIFFERENT
-    // engine name, so a second Awesomizer inject doubled the watchdog, the
-    // 10s scan, the feed observer and every document listener.
+    // cannot cross isolated worlds, but the DOM claim can: if another copy of
+    // THIS engine already claimed this page, this copy registers nothing at
+    // all — no listeners, no observers, no timers, no second #pe-hover-box.
+    // v1.1.10: narrowed to our OWN claim value only (see ENGINE_CLAIM_VALUE).
     try {
-        const _claimed = document.documentElement.getAttribute('data-pe-engine');
-        if (_claimed) {
+        const _claimed = document.documentElement.getAttribute(ENGINE_CLAIM_ATTR);
+        if (_claimed === ENGINE_CLAIM_VALUE) {
             console.log(`[PE] ${VERSION} standing down at load — engine "${_claimed}" already claimed this page`);
             return;
         }
@@ -1708,19 +1714,23 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
         // v1.1.2: single-engine mutex. window.__PE_INIT cannot cross extension
         // worlds, so a duplicate engine (FOXY lineage / double install) could
         // run a second #pe-hover-box alongside this one. The DOM IS shared —
-        // claim it; if another engine already claimed, this load stands down.
+        // claim it; if another copy of THIS engine already claimed, this load
+        // stands down.
         // v1.1.9: the claim is honoured for ANY existing value — a second
         // Awesomizer copy (same name) used to sail through and double every
         // observer, interval and listener. (Load-time stand-down in the
         // prelude catches it even earlier; this is the async-race backstop.)
+        // v1.1.10: narrowed — a FOREIGN data-pe-engine value (FOXY Mobile age
+        // filter, Patriots Eternal on PDW) must NOT block Awesomizer from
+        // starting; only our OWN claim (ENGINE_CLAIM_VALUE) stands down, and
+        // starting overwrites whatever foreign claim was there.
         try {
-            const CLAIM = 'data-pe-engine';
-            const existing = document.documentElement.getAttribute(CLAIM);
-            if (existing) {
+            const existing = document.documentElement.getAttribute(ENGINE_CLAIM_ATTR);
+            if (existing === ENGINE_CLAIM_VALUE) {
                 console.log(`[PE] ${VERSION} standing down — engine "${existing}" already claimed this page`);
                 return;
             }
-            document.documentElement.setAttribute(CLAIM, 'awesomizer');
+            document.documentElement.setAttribute(ENGINE_CLAIM_ATTR, ENGINE_CLAIM_VALUE);
         } catch {}
         console.log(`[PE] ${SCRIPT_NAME} ${VERSION} | ${SITE.host} [${SITE.siteKey}] | per-site config`);
         await peDB.init(); if (peDB.db) peDB.cleanup();
