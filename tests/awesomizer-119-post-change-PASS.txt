@@ -1,0 +1,18 @@
+PASS  H1  rapid hover/leave: at most one box, hidden when not on thumb/box
+PASS  H2  leave thumb, then mouseover on non-anchor content: box hides anyway
+PASS  H3  scroll hides auto-pinned tweet box with video
+PASS  H4  window blur hides auto-pinned tweet box
+PASS  H5  visibilitychange hidden hides auto-pinned tweet box
+PASS  H6  document mouseleave hides auto-pinned tweet (coords on box, no rescue)
+PASS  H7  Escape hides auto-pinned tweet box immediately
+PASS  H8  target removal mid-hover hides auto-pinned tweet box
+PASS  H9  hide->reshow within 400ms: delayed wipe does not blank the new show
+PASS  H10  stale async resolveTarget completion loses to a newer hover
+PASS  L1  200 mutations: no new listeners/observer/box; scan loop is bounded
+PASS  K1  LRU caches respect CACHE_LIMITS under bulk hovers
+PASS  K2  second init with data-pe-engine=awesomizer stands down completely
+PASS  K3  teardown clears intervals/observers/listeners/box; engine stays dead
+PASS  K4  bad input: hide() with null box, resolveTarget(null), null mutation target
+PASS  V1  version bumped to 1.1.9 in content.js + manifest.json
+
+SUMMARY: 16/16 pass, 0 fail (unexpected failures: 0)

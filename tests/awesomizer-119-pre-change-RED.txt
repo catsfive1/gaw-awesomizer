@@ -1,0 +1,18 @@
+FAIL  H1  rapid hover/leave: at most one box, hidden when not on thumb/box  [expected-fail pre-change]  -- rapid hover/leave settle: box not visibility:hidden (style.visibility=visible)
+FAIL  H2  leave thumb, then mouseover on non-anchor content: box hides anyway  [expected-fail pre-change]  -- stray mouseover kept the box up: box still pe-visible
+FAIL  H3  scroll hides auto-pinned tweet box with video  [expected-fail pre-change]  -- scroll did not dismiss auto-pinned tweet: box still pe-visible
+FAIL  H4  window blur hides auto-pinned tweet box  [expected-fail pre-change]  -- blur did not dismiss auto-pinned tweet: box still pe-visible
+FAIL  H5  visibilitychange hidden hides auto-pinned tweet box  [expected-fail pre-change]  -- visibilitychange did not dismiss auto-pinned tweet: box still pe-visible
+FAIL  H6  document mouseleave hides auto-pinned tweet (coords on box, no rescue)  [expected-fail pre-change]  -- mouseleave did not dismiss auto-pinned tweet: box still pe-visible
+FAIL  H7  Escape hides auto-pinned tweet box immediately  [expected-fail pre-change]  -- Escape left box visible (no visibility:hidden)
+FAIL  H8  target removal mid-hover hides auto-pinned tweet box  [expected-fail pre-change]  -- target removal did not dismiss auto-pinned tweet: box still pe-visible
+FAIL  H9  hide->reshow within 400ms: delayed wipe does not blank the new show  [expected-fail pre-change]  -- box content was wiped by the delayed clear (got: )
+FAIL  H10  stale async resolveTarget completion loses to a newer hover  [expected-fail pre-change]  -- stale A completion hijacked the box (got: <div class="pe-hz-comments"><div class="pe-hz-comments-header"><span>TOP 1 COMME)
+FAIL  L1  200 mutations: no new listeners/observer/box; scan loop is bounded  [expected-fail pre-change]  -- unbounded scan loop: 188 scans during 3s quiet window (total 219)
+FAIL  K1  LRU caches respect CACHE_LIMITS under bulk hovers  [expected-fail pre-change]  -- engine debug/teardown hook (window.__PE_DEBUG__) missing
+FAIL  K2  second init with data-pe-engine=awesomizer stands down completely  [expected-fail pre-change]  -- engine debug/teardown hook missing
+FAIL  K3  teardown clears intervals/observers/listeners/box; engine stays dead  [expected-fail pre-change]  -- teardown not exposed
+FAIL  K4  bad input: hide() with null box, resolveTarget(null), null mutation target  [expected-fail pre-change]  -- HOVER not exposed via debug hook
+FAIL  V1  version bumped to 1.1.9 in content.js + manifest.json  [expected-fail pre-change]  -- content.js VERSION not 1.1.9
+
+SUMMARY: 0/16 pass, 16 fail (pre-change RED run; expected failures: 16, unexpected: 0)

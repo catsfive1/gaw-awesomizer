@@ -6,11 +6,26 @@
 (async function() {
     'use strict';
 
-    const VERSION = '1.1.8';
+    const VERSION = '1.1.9';
     const SCRIPT_NAME = 'GAW Awesomizer';
 
     if (window.__PE_INIT) return;
     window.__PE_INIT = true;
+
+    // v1.1.9: cross-world duplicate stand-down at LOAD time. window.__PE_INIT
+    // cannot cross isolated worlds, but the DOM claim can: if ANY engine
+    // (including another copy of this one) already claimed this page, this
+    // copy registers nothing at all — no listeners, no observers, no timers,
+    // no second #pe-hover-box. The old code only stood down for a DIFFERENT
+    // engine name, so a second Awesomizer inject doubled the watchdog, the
+    // 10s scan, the feed observer and every document listener.
+    try {
+        const _claimed = document.documentElement.getAttribute('data-pe-engine');
+        if (_claimed) {
+            console.log(`[PE] ${VERSION} standing down at load — engine "${_claimed}" already claimed this page`);
+            return;
+        }
+    } catch {}
 
     // =========================================================================
     // MV3 SHIM LAYER — replaces Tampermonkey's GM_* API surface.
@@ -836,9 +851,15 @@
     // =========================================================================
     const C = { BG: '#111', BG2: '#1a1a1a', BG3: '#242424', BORDER: '#2a2a2a', BORDER2: '#3a3a3a', TEXT: '#E0E0E0', TEXT2: '#888', TEXT3: '#555', ACCENT: '#4A9EFF', GREEN: '#34C759', RED: '#FF453A', WARN: '#FF9F0A', QUOTE_BG: '#1e2a38' };
     const HOVER_MARGIN = 50;
+    // v1.1.9: short leave-hide. 1.1.8 used 1500ms and let every document
+    // mouseover reset it, so a moving pointer kept a left-behind zoom alive
+    // indefinitely ("images stay up"). Leaving thumb/box now hides fast, and
+    // only a mouseover on a real hover anchor (or the box itself) cancels it.
+    const HIDE_LEAVE_MS = 350;
 
     const HOVER = {
         box: null, currentKey: null, _showTimer: null, _hideTimer: null, _pendingTarget: null, _pendingEvent: null, _anchorEl: null,
+        _gen: 0, _wipeTimer: null,
         // Load-integrity: while _loadingKey is set, hide() only records intent
         // (_wantHide) and must NOT null currentKey. Post-fetch re-show depends on
         // currentKey surviving the await. v1.1.0 lost it to 450ms grace; v1.1.1
@@ -847,21 +868,52 @@
         bindDocument() {
             if (this._docBound) return;
             this._docBound = true;
-            document.addEventListener('mouseover', e => this._onOver(e));
+            document.addEventListener('mouseover', this._hOver = e => this._onOver(e));
             // v1.1.7: global pointer position — powers the pin-abandon rule
             // (Commander directive: a zoom box MUST die when the mouse moves away).
-            document.addEventListener('mousemove', e => { STATE._mx = e.clientX; STATE._my = e.clientY; }, { passive: true });
-            document.addEventListener('mouseout', e => {
-                if (STATE.hoverPinned) return;
+            // v1.1.9: _mAt freshness stamp — coords older than the abandon
+            // window (pointer left the window, renderer dropped events) now
+            // count as "gone" instead of freezing the rule with stale values.
+            document.addEventListener('mousemove', this._hMove = e => { STATE._mx = e.clientX; STATE._my = e.clientY; STATE._mAt = Date.now(); }, { passive: true });
+            // v1.1.9: leaving to ANYWHERE that is not the box arms a SHORT
+            // force-hide (HIDE_LEAVE_MS). force=true — an auto-pinned box, a
+            // referenced video or a latched _pointerOverBox can no longer veto
+            // the leave. Only a mouseover on a real hover anchor or the box
+            // itself cancels it in _onOver; mouseover on plain content does
+            // NOT (1.1.8 bug: every document mouseover cleared this timer, so
+            // the leave-hide kept resetting while the pointer moved).
+            document.addEventListener('mouseout', this._hOut = e => {
                 const rt = e.relatedTarget;
                 if (rt && rt.closest && rt.closest('#pe-hover-box')) { clearTimeout(this._hideTimer); return; }
                 clearTimeout(this._hideTimer);
-                this._hideTimer = setTimeout(() => {
-                    if (STATE.hoverPinned || STATE.currentVideo) return;
-                    if (this._pointerOverBox) return;
-                    this.hide();
-                }, 1500);
+                this._hideTimer = setTimeout(() => this.hide(true), HIDE_LEAVE_MS);
             });
+            // v1.1.9: pointer left the window entirely (mouseout with a null
+            // relatedTarget lands in the handler above and covers this too).
+            document.addEventListener('mouseleave', this._hLeave = () => this.hide(true));
+            // v1.1.9: tab/window deactivated or hidden — dismiss immediately.
+            window.addEventListener('blur', this._hBlur = () => this.hide(true));
+            document.addEventListener('visibilitychange', this._hVis = () => { if (document.hidden) this.hide(true); });
+        },
+        // v1.1.9: full teardown — clears timers, the watchdog, every document/
+        // window listener bindDocument owns, and the box itself.
+        teardown() {
+            clearTimeout(this._showTimer); clearTimeout(this._hideTimer); clearTimeout(this._wipeTimer);
+            this._showTimer = this._hideTimer = this._wipeTimer = null;
+            if (this._wdTimer) { clearInterval(this._wdTimer); this._wdTimer = null; }
+            if (this._hOver) document.removeEventListener('mouseover', this._hOver);
+            if (this._hMove) document.removeEventListener('mousemove', this._hMove);
+            if (this._hOut) document.removeEventListener('mouseout', this._hOut);
+            if (this._hLeave) document.removeEventListener('mouseleave', this._hLeave);
+            if (this._hVis) document.removeEventListener('visibilitychange', this._hVis);
+            if (this._hBlur) window.removeEventListener('blur', this._hBlur);
+            if (this._hScroll) window.removeEventListener('scroll', this._hScroll);
+            this._docBound = false; this._scrollBound = false;
+            if (this.box) { try { this.box.remove(); } catch {} this.box = null; }
+            this._pointerOverBox = false; this._pendingTarget = null; this._pendingEvent = null;
+            this._anchorEl = null; this.currentKey = null; this._loadingKey = null;
+            this._userPinned = false; this._pinAbandonSince = null;
+            this._gen++;
         },
         init() {
             if (this.box) return;
@@ -899,9 +951,12 @@
             // fires; this is the classic hoverzoom escape hatch.
             if (!this._scrollBound) {
                 this._scrollBound = true;
-                window.addEventListener('scroll', () => {
+                window.addEventListener('scroll', this._hScroll = () => {
                     try {
-                        if (this._pointerOverBox || STATE.hoverPinned) return;
+                        // v1.1.9: page scroll dismisses the zoom even when the
+                        // box is auto-pinned (tweet/video) or _pointerOverBox
+                        // latched stale; only a USER-pinned box survives.
+                        if (this._userPinned) return;
                         if (this.box && this.box.classList.contains('pe-visible')) this.hide(true);
                     } catch {}
                 }, { passive: true, capture: true });
@@ -926,19 +981,38 @@
                         return;
                     }
                     if (!this.box || !this.box.classList.contains('pe-visible')) return;
+                    // v1.1.9: the hover's anchor was removed from the DOM
+                    // (React re-render ate the node mid-hover). Nothing can
+                    // re-engage — dismiss now, pinned or not.
+                    if (this._anchorEl && !this._anchorEl.isConnected) {
+                        STATE.hoverPinned = false; this._userPinned = false; this._pinAbandonSince = null;
+                        this.hide(true);
+                        return;
+                    }
                     // v1.1.7 PIN-ABANDON: a pinned box is kept only while the
                     // pointer is in or near it (>150px away, continuously, for
                     // >3.5s = abandoned → unpin + dismiss). Covers tweet
                     // auto-pin, accidental clicks and SPACE.
+                    // v1.1.9: coords older than 3.5s (pointer left the window,
+                    // or no mousemove was ever seen) now count as gone — the
+                    // 1.1.8 rule skipped entirely on missing/stale _mx/_my and
+                    // stranded pinned boxes forever.
                     if (STATE.hoverPinned && this.box) {
                         const mx = STATE._mx, my = STATE._my;
-                        // NOTE: _pointerOverBox deliberately NOT consulted — it can latch
-                        // stale; the 150px distance already covers on/near-box.
-                        if (typeof mx === 'number') {
-                            const r = this.box.getBoundingClientRect();
-                            const dx = Math.max(r.left - mx, 0, mx - r.right);
-                            const dy = Math.max(r.top - my, 0, my - r.bottom);
-                            if (Math.hypot(dx, dy) > 150) {
+                        const mAt = STATE._mAt || 0;
+                        const stale = !mAt || (Date.now() - mAt) > 3500;
+                        if (this._pointerOverBox && !stale) {
+                            // pointer verifiably on the box with fresh coords — engaged.
+                            this._pinAbandonSince = null;
+                        } else {
+                            let far = false;
+                            if (typeof mx === 'number') {
+                                const r = this.box.getBoundingClientRect();
+                                const dx = Math.max(r.left - mx, 0, mx - r.right);
+                                const dy = Math.max(r.top - my, 0, my - r.bottom);
+                                far = Math.hypot(dx, dy) > 150;
+                            }
+                            if (stale || far) {
                                 if (!this._pinAbandonSince) this._pinAbandonSince = Date.now();
                                 else if (Date.now() - this._pinAbandonSince > 3500) {
                                     if (CONFIG.debugMode) console.log('[PE] pin-abandon: dismissing pinned box');
@@ -968,20 +1042,27 @@
             this.init();
         },
         async _onOver(e) {
+            // v1.1.9: generation token — resolveTarget awaits network fetches
+            // (numeric-id lookups); a slower earlier hover completing after a
+            // newer one used to overwrite _pendingTarget and hijack the box
+            // with stale content.
+            const gen = ++this._gen;
             // v1.1.7: mouseover fires on every element change — a second, more
             // reliable pointer-position source for the pin-abandon rule (mousemove
             // alone can stall when the renderer drops single events).
-            STATE._mx = e.clientX; STATE._my = e.clientY;
+            STATE._mx = e.clientX; STATE._my = e.clientY; STATE._mAt = Date.now();
             if (!CONFIG.hoverZoom || STATE.hoverPinned) return;
             this.ensureBox();
             // Ignore mouseovers inside the box so vote/video/scroll don't re-arm hide.
-            if (this.box && this.box.contains(e.target)) { clearTimeout(this._hideTimer); this._wantHide = false; return; }
-            clearTimeout(this._hideTimer);
-            this._wantHide = false;
+            if (this.box && this.box.contains(e.target)) { clearTimeout(this._hideTimer); this._wantHide = false; this._pointerOverBox = true; return; }
+            this._pointerOverBox = false; // v1.1.9: resync — pointer is NOT on the box
             STATE.lastHovered.unshift({ ts: Date.now(), tag: e.target.tagName, classes: e.target.className?.substring?.(0,80)||'' });
             if (STATE.lastHovered.length > 2) STATE.lastHovered.pop();
             const target = await this.resolveTarget(e.target);
-            if (!target) { clearTimeout(this._showTimer); if (this.currentKey) this._hideTimer = setTimeout(() => this.hide(), 1500); return; }
+            if (gen !== this._gen) return; // stale completion — a newer hover owns the box now
+            if (!target) return; // not a hover anchor: any pending leave-hide stands
+            clearTimeout(this._hideTimer); // pointer is genuinely on a hover anchor
+            this._wantHide = false;
             if (target.key === this.currentKey) return;
             this._pendingTarget = target; this._pendingEvent = e;
             this._anchorEl = e.target.closest('img') || e.target.closest('[href]') || e.target;
@@ -1015,21 +1096,33 @@
                 return;
             }
             clearTimeout(this._showTimer);
+            clearTimeout(this._wipeTimer); this._wipeTimer = null;
             this._pendingTarget = null;
             this._anchorEl = null;
             this._wantHide = false;
             this._loadingKey = null;
+            // v1.1.9: every hide that actually proceeds is terminal — drop any
+            // pin state so the next hover isn't blocked by a stale auto-pin.
+            STATE.hoverPinned = false; this._userPinned = false; this._pinAbandonSince = null;
             if (STATE.currentVideo) try { STATE.currentVideo.pause(); } catch {}
             STATE.currentVideo = null;
             const box = this.box;
             if (box) {
+                // v1.1.9: IMMEDIATE dismissal — drop the visible/pinned classes
+                // and hide the element outright; the fade class is cosmetic.
                 box.classList.remove('pe-visible', 'pe-pinned');
+                box.style.visibility = 'hidden';
                 box.classList.add('pe-hiding');
-                setTimeout(() => {
-                    if (box === this.box || !document.body.contains(box)) {
-                        box.classList.remove('pe-hiding');
-                        box.innerHTML = '';
-                    }
+                // v1.1.9: the delayed content wipe now lives in a timer we OWN
+                // and cancel. The 1.1.8 anonymous timer kept firing after a
+                // quick re-show and blanked the new content (blank stuck box).
+                const wb = box;
+                this._wipeTimer = setTimeout(() => {
+                    this._wipeTimer = null;
+                    if (wb !== this.box) return;
+                    if (wb.classList.contains('pe-visible')) return; // re-shown since
+                    wb.classList.remove('pe-hiding');
+                    wb.innerHTML = '';
                 }, 400);
             }
             this.currentKey = null;
@@ -1050,6 +1143,9 @@
             this.show(target, e);
         },
         async resolveTarget(t) {
+            // v1.1.9: bad-input guard — a null/detached target resolves to
+            // "nothing", never a crash.
+            if (!t || typeof t.closest !== 'function') return null;
             const postEl = t.closest('.post'); if (postEl) STATE.hoveredPostEl = postEl;
             const link = t.closest('[href]'); const src = t.getAttribute?.('src');
             // COMMANDER DIRECTIVE 2026-07-22: hover-zoom fires ONLY on post
@@ -1160,6 +1256,9 @@
             this.ensureBox();
             const box = this.box, key = target.key;
             clearTimeout(this._hideTimer);
+            // v1.1.9: a show inside the 400ms fade of a previous hide must
+            // cancel that hide's delayed content wipe (it blanked new content).
+            clearTimeout(this._wipeTimer); this._wipeTimer = null;
             STATE.currentVideo = null; STATE.hoverPinned = false; this._userPinned = false;
             box.innerHTML = ''; box.classList.remove('pe-visible', 'pe-hiding', 'pe-pinned');
             const actionBar = `<div class="pe-hover-actions"><button class="pe-hover-action pe-hvote-up" data-action="voteup">▲</button><button class="pe-hover-action pe-hvote-dn" data-action="votedown">▼</button><span class="pe-hover-sep"></span><button class="pe-hover-action" data-action="read">•</button><button class="pe-hover-action" data-action="copy">📋</button><button class="pe-hover-action" data-action="open">↗</button></div>`;
@@ -1435,8 +1534,9 @@
     // Only STATE.hoveredPostEl tracking remains (needed for hover-based vote/read
     // actions); the .pe-nav-highlight toggling that used to fire here is removed.
     // The keyboard-driven J/K navigation highlight in navigatePost() is untouched.
-    document.addEventListener('mouseover', e => { const p = e.target.closest('.post'); if (p) { STATE.hoveredPostEl = p; } });
-    document.addEventListener('keydown', e => {
+    // v1.1.9: both listeners are named so teardown() can remove them.
+    function _docMouseover(e) { if (!e || !e.target || !e.target.closest) return; const p = e.target.closest('.post'); if (p) { STATE.hoveredPostEl = p; } }
+    function _docKeydown(e) {
         if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) return;
         const k = e.key.toLowerCase();
         if (e.key === '?' || (e.shiftKey && k === '/')) { e.preventDefault(); toggleHelpOverlay(); return; }
@@ -1460,7 +1560,7 @@
         if (k === 'h' && !e.ctrlKey && !STATE.settingsPanelOpen) { e.preventDefault(); bulkHideVisible(); return; }
         if (k === 't' && CONFIG.debugMode) { e.preventDefault(); captureDebug(); return; }
         if (k === 'z' && e.ctrlKey) { e.preventDefault(); undoLastVote(); return; }
-        if (e.key === 'Escape') { if (STATE.helpOverlayOpen) toggleHelpOverlay(); else if (STATE.hoverPinned || HOVER.currentKey || HOVER._loadingKey) { STATE.hoverPinned = false; HOVER.hide(true); showSnack('Unpinned', 'info'); } else if (STATE.settingsPanelOpen) _saveAndClose(); return; }
+        if (e.key === 'Escape') { if (STATE.helpOverlayOpen) toggleHelpOverlay(); else if (STATE.hoverPinned || HOVER.currentKey || HOVER._loadingKey || (HOVER.box && HOVER.box.classList.contains('pe-visible'))) { STATE.hoverPinned = false; HOVER.hide(true); showSnack('Unpinned', 'info'); } else if (STATE.settingsPanelOpen) _saveAndClose(); return; }
         if (['1','2','4','8'].includes(k) && !e.ctrlKey) { e.preventDefault(); CONFIG.maxHours = parseInt(k); saveState(); scheduleFullRescan(); showSnack(k+'h', 'info'); return; }
         if (k === 'm' && !e.ctrlKey) { if (STATE.settingsPanelOpen) _saveAndClose(); else openSettingsPanel(); return; }
         if (k === 'a' && STATE.hoveredPostEl && !STATE.settingsPanelOpen) { e.preventDefault(); handleVote('up'); return; }
@@ -1468,11 +1568,19 @@
         if (k === 's' && !e.ctrlKey && !STATE.settingsPanelOpen) { CONFIG.safeMode = !CONFIG.safeMode; scheduleFullRescan(); showSnack(CONFIG.safeMode ? 'Safe ON' : 'Safe OFF', CONFIG.safeMode ? 'success' : 'info'); return; }
         if (k === 'p') window.scrollBy({ top: window.innerHeight * 0.85, behavior: 'smooth' });
         if (k === 'o') window.scrollBy({ top: -window.innerHeight * 0.85, behavior: 'smooth' });
-    });
+    }
+    document.addEventListener('mouseover', _docMouseover);
+    document.addEventListener('keydown', _docKeydown);
 
     // Status bar
-    function createStatusBar() { if (STATE.isPostPage) return; const b = document.createElement('div'); b.id = 'pe-status-bar'; document.body.appendChild(b); updateStatusBar(); setTimeout(() => { if (document.getElementById('gam-status-bar')) b.style.bottom = '48px'; }, 2000); }
-    function updateStatusBar() { const b = document.getElementById('pe-status-bar'); if (!b) return; const sn = SITE.isGAW ? 'GAW' : 'PDW'; b.innerHTML = `<span class="pe-pill-brand">${SCRIPT_NAME} ${VERSION} [${sn}]</span><span class="pe-pill-sep"></span><span class="pe-pill-stat"><b>${STATE.visibleCount}</b> vis</span><span class="pe-pill-stat"><b>${STATE.hiddenCount}</b> hid</span><span class="pe-pill-stat pe-session-stat">${STATE.sessionProcessed} proc</span>${CONFIG.safeMode?'<span class="pe-bar-badge">SAFE</span>':''}${CONFIG.keywords.length?'<span class="pe-bar-badge pe-bar-kw">KW:'+CONFIG.keywords.length+'</span>':''}${CONFIG.blocklist.length?'<span class="pe-bar-badge pe-bar-bl">BL:'+CONFIG.blocklist.length+'</span>':''}<span class="pe-pill-sep"></span><button id="pe-btn-post" class="pe-pill-btn pe-btn-post">POST</button><button id="pe-btn-hrs" class="pe-pill-btn">${CONFIG.maxHours}h</button><button id="pe-btn-safe" class="pe-pill-btn${CONFIG.safeMode?' pe-active':''}">S</button><button id="pe-btn-help" class="pe-pill-btn">?</button><button id="pe-btn-set" class="pe-pill-btn">M</button><button id="pe-btn-dbg" class="pe-pill-btn pe-btn-debug">DBG</button>`; document.getElementById('pe-btn-post').onclick = () => location.href = SITE.submitUrl(); document.getElementById('pe-btn-hrs').onclick = () => { const o = [1,2,4,8,12,24]; CONFIG.maxHours = o[(o.indexOf(CONFIG.maxHours)+1)%o.length]; saveState(); scheduleFullRescan(); showSnack(CONFIG.maxHours+'h', 'info'); }; document.getElementById('pe-btn-safe').onclick = () => { CONFIG.safeMode = !CONFIG.safeMode; scheduleFullRescan(); }; document.getElementById('pe-btn-help').onclick = toggleHelpOverlay; document.getElementById('pe-btn-set').onclick = () => { if (STATE.settingsPanelOpen) closeSettingsPanel(); else openSettingsPanel(); }; document.getElementById('pe-btn-dbg').onclick = captureDebug; }
+    // v1.1.9: createStatusBar is idempotent, and updateStatusBar skips the
+    // innerHTML rewrite when the markup is unchanged. The 1.1.8 body-fallback
+    // observer watched the status bar's own subtree: every scan rewrote the
+    // bar, the observer saw the write, scheduled another scan — a per-frame
+    // scan storm for the life of the tab.
+    let _lastStatusBarHtml = '';
+    function createStatusBar() { if (STATE.isPostPage) return; if (document.getElementById('pe-status-bar')) { updateStatusBar(); return; } const b = document.createElement('div'); b.id = 'pe-status-bar'; document.body.appendChild(b); updateStatusBar(); setTimeout(() => { if (document.getElementById('gam-status-bar')) b.style.bottom = '48px'; }, 2000); }
+    function updateStatusBar() { const b = document.getElementById('pe-status-bar'); if (!b) return; const sn = SITE.isGAW ? 'GAW' : 'PDW'; const html = `<span class="pe-pill-brand">${SCRIPT_NAME} ${VERSION} [${sn}]</span><span class="pe-pill-sep"></span><span class="pe-pill-stat"><b>${STATE.visibleCount}</b> vis</span><span class="pe-pill-stat"><b>${STATE.hiddenCount}</b> hid</span><span class="pe-pill-stat pe-session-stat">${STATE.sessionProcessed} proc</span>${CONFIG.safeMode?'<span class="pe-bar-badge">SAFE</span>':''}${CONFIG.keywords.length?'<span class="pe-bar-badge pe-bar-kw">KW:'+CONFIG.keywords.length+'</span>':''}${CONFIG.blocklist.length?'<span class="pe-bar-badge pe-bar-bl">BL:'+CONFIG.blocklist.length+'</span>':''}<span class="pe-pill-sep"></span><button id="pe-btn-post" class="pe-pill-btn pe-btn-post">POST</button><button id="pe-btn-hrs" class="pe-pill-btn">${CONFIG.maxHours}h</button><button id="pe-btn-safe" class="pe-pill-btn${CONFIG.safeMode?' pe-active':''}">S</button><button id="pe-btn-help" class="pe-pill-btn">?</button><button id="pe-btn-set" class="pe-pill-btn">M</button><button id="pe-btn-dbg" class="pe-pill-btn pe-btn-debug">DBG</button>`; if (html === _lastStatusBarHtml) return; _lastStatusBarHtml = html; b.innerHTML = html; document.getElementById('pe-btn-post').onclick = () => location.href = SITE.submitUrl(); document.getElementById('pe-btn-hrs').onclick = () => { const o = [1,2,4,8,12,24]; CONFIG.maxHours = o[(o.indexOf(CONFIG.maxHours)+1)%o.length]; saveState(); scheduleFullRescan(); showSnack(CONFIG.maxHours+'h', 'info'); }; document.getElementById('pe-btn-safe').onclick = () => { CONFIG.safeMode = !CONFIG.safeMode; scheduleFullRescan(); }; document.getElementById('pe-btn-help').onclick = toggleHelpOverlay; document.getElementById('pe-btn-set').onclick = () => { if (STATE.settingsPanelOpen) closeSettingsPanel(); else openSettingsPanel(); }; document.getElementById('pe-btn-dbg').onclick = captureDebug; }
 
     // Settings panel
     function _readAndApplySettings() {
@@ -1577,10 +1685,14 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
         // worlds, so a duplicate engine (FOXY lineage / double install) could
         // run a second #pe-hover-box alongside this one. The DOM IS shared —
         // claim it; if another engine already claimed, this load stands down.
+        // v1.1.9: the claim is honoured for ANY existing value — a second
+        // Awesomizer copy (same name) used to sail through and double every
+        // observer, interval and listener. (Load-time stand-down in the
+        // prelude catches it even earlier; this is the async-race backstop.)
         try {
             const CLAIM = 'data-pe-engine';
             const existing = document.documentElement.getAttribute(CLAIM);
-            if (existing && existing !== 'awesomizer') {
+            if (existing) {
                 console.log(`[PE] ${VERSION} standing down — engine "${existing}" already claimed this page`);
                 return;
             }
@@ -1631,24 +1743,64 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
         }, 5000);
         if (CONFIG.hideSidebar) document.body.classList.add('pe-no-side');
         const sk = 'pe_scroll_' + window.location.pathname.replace(/[^a-z0-9]/gi, '_').substring(0, 50);
-        window.addEventListener('beforeunload', () => GM_setValue(sk, window.scrollY));
+        // v1.1.9: named so teardown() can remove it.
+        _beforeUnloadH = () => GM_setValue(sk, window.scrollY);
+        window.addEventListener('beforeunload', _beforeUnloadH);
         const ss = GM_getValue(sk, 0); if (ss > 0 && !STATE.isPostPage) setTimeout(() => window.scrollTo(0, ss), 300);
-        new MutationObserver(() => scheduleScan()).observe(document.querySelector('main') || document.body, { childList: true, subtree: true });
-        setInterval(() => _doScanFeed(true), 10000);
+        // v1.1.9: the feed observer is owned (disconnected on teardown) and
+        // IGNORES the extension's own UI writes. The 1.1.8 body fallback
+        // watched the status bar / hover box / snack subtrees: our own
+        // innerHTML writes retriggered scans — a self-sustaining scan loop.
+        _feedObserver = new MutationObserver(muts => {
+            for (const m of muts) {
+                if (!m || !m.target) continue; // bad input: nothing to attribute
+                const t = m.target;
+                if (t.id && String(t.id).startsWith('pe-')) continue; // our UI
+                const added = m.addedNodes && m.addedNodes[0];
+                if (added && added.id && String(added.id).startsWith('pe-')) continue;
+                if (t.closest && t.closest('#pe-hover-box,#pe-status-bar,#pe-snack,#pe-settings-panel,#pe-settings-backdrop,#pe-help-overlay,#pe-help-backdrop')) continue;
+                scheduleScan();
+                break;
+            }
+        });
+        _feedObserver.observe(document.querySelector('main') || document.body, { childList: true, subtree: true });
+        _scanInterval = setInterval(() => _doScanFeed(true), 10000);
         // Re-prime caches every 2 min so newly-loaded feed posts (infinite scroll)
         // get their uuid->id + external link resolved. Throttled internally to 60s.
-        if (!STATE.isPostPage) setInterval(() => primeCachesFromFeedApi(), 120000);
+        if (!STATE.isPostPage) _primeInterval = setInterval(() => primeCachesFromFeedApi(), 120000);
         // Soft integrity sweep: recreate orphaned overlays without stomping loads.
-        setInterval(() => {
+        _sweepInterval = setInterval(() => {
             try { HOVER.ensureBox(); } catch {}
             if (!document.getElementById('pe-status-bar') && !STATE.isPostPage) { try { createStatusBar(); } catch {} }
             if (!document.getElementById('pe-styles')) { try { injectStyles(); } catch {} }
         }, 30000);
         // Extension-reload guard: chrome.runtime dies after update while tab stays open.
-        setInterval(() => {
+        _ctxInterval = setInterval(() => {
             try { if (chrome.runtime && !chrome.runtime.id && !STATE._ctxLostShown) { STATE._ctxLostShown = true; showSnack('FOXY: reload page after extension update', 'warn', 8000); } } catch {}
         }, 15000);
         console.log(`[PE] Ready | ${STATE.visibleCount} vis ${STATE.hiddenCount} hid | IDB:${peDB.db?'yes':'no'} pre:${STATE.idbHiddenCount}`);
+    }
+
+    // v1.1.9: engine-level teardown — every interval, observer, document/window
+    // listener and DOM node this engine owns, released. Nothing called it in
+    // 1.1.8 (there was no teardown at all); exposed via window.__PE_DEBUG__
+    // for the 119 test suite and any future watchdog that needs a clean stop.
+    let _feedObserver = null, _scanInterval = null, _primeInterval = null, _sweepInterval = null, _ctxInterval = null, _beforeUnloadH = null;
+    function teardown() {
+        STATE.isHydrated = false;
+        if (_feedObserver) { try { _feedObserver.disconnect(); } catch {} _feedObserver = null; }
+        for (const id of [_scanInterval, _primeInterval, _sweepInterval, _ctxInterval]) { if (id) { try { clearInterval(id); } catch {} } }
+        _scanInterval = _primeInterval = _sweepInterval = _ctxInterval = null;
+        document.removeEventListener('mouseover', _docMouseover);
+        document.removeEventListener('keydown', _docKeydown);
+        if (_beforeUnloadH) window.removeEventListener('beforeunload', _beforeUnloadH);
+        try { HOVER.teardown(); } catch {}
+        for (const id of ['pe-hover-box', 'pe-status-bar', 'pe-styles', 'pe-snack', 'pe-help-overlay', 'pe-help-backdrop', 'pe-settings-panel', 'pe-settings-backdrop']) {
+            try { const el = document.getElementById(id); if (el) el.remove(); } catch {}
+        }
+        try { document.documentElement.removeAttribute('data-pe-engine'); } catch {}
+        try { delete window.__PE_INIT; } catch { try { window.__PE_INIT = undefined; } catch {} }
+        console.log(`[PE] ${VERSION} teardown complete`);
     }
 
     // Toolbar popup bridge — new in the extension port. Lets the popup show
@@ -1679,6 +1831,11 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
         }
         return false;
     });
+
+    // v1.1.9: test/diagnostic surface (isolated world only — the page cannot
+    // see this). The 119 suite drives teardown, cache-cap and bad-input checks
+    // through it; nothing here is reachable from site JS.
+    window.__PE_DEBUG__ = { teardown, HOVER, STATE, CACHE_LIMITS, VERSION };
 
     init();
 })();
