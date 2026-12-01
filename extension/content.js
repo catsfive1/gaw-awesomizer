@@ -352,9 +352,12 @@
         if (consoleErrors.length > 30) consoleErrors.shift();
         origError.apply(console, args);
     };
-    window.addEventListener('error', e => {
+    // v1.1.9-R2 (m-1295-2): named handler — teardown() removes it (the old
+    // anonymous listener survived teardown and accumulated on re-inject).
+    const _hWinError = e => {
         consoleErrors.push({ ts: Date.now(), msg: `${e.message} @ ${e.filename}:${e.lineno}` });
-    });
+    };
+    window.addEventListener('error', _hWinError);
 
     // =========================================================================
     // SITE ADAPTER
@@ -699,7 +702,10 @@
     // (confirmed working against the live site) and fetchNumericIdForUuid()'s
     // on-demand network fallback fully cover correctness on their own. Left in
     // place as harmless dead code rather than removed, since it costs nothing.
-    function interceptNetworkForIds() { const orig = XMLHttpRequest.prototype.send; XMLHttpRequest.prototype.send = function(...a) { this.addEventListener('load', function() { try { if (this.responseText?.startsWith('{')) { const d = JSON.parse(this.responseText); if (d.posts && Array.isArray(d.posts)) d.posts.forEach(p => { if (p.uuid && p.id) setUuidId(p.uuid, String(p.id)); }); if (d.post?.uuid && d.post?.id) { setUuidId(d.post.uuid, String(d.post.id)); if (STATE.isPostPage && d.post.uuid === STATE.currentPostUuid) STATE.currentPostNumericId = String(d.post.id); } } } catch {} }); return orig.apply(this, a); }; }
+    // v1.1.9-R2 (m-1295-2): idempotency guard + teardown restore handle. The old
+    // code re-wrapped send on every inject and teardown never restored it.
+    let _origXhrSend = null;
+    function interceptNetworkForIds() { if (_origXhrSend) return; _origXhrSend = XMLHttpRequest.prototype.send; const orig = _origXhrSend; XMLHttpRequest.prototype.send = function(...a) { this.addEventListener('load', function() { try { if (this.responseText?.startsWith('{')) { const d = JSON.parse(this.responseText); if (d.posts && Array.isArray(d.posts)) d.posts.forEach(p => { if (p.uuid && p.id) setUuidId(p.uuid, String(p.id)); }); if (d.post?.uuid && d.post?.id) { setUuidId(d.post.uuid, String(d.post.id)); if (STATE.isPostPage && d.post.uuid === STATE.currentPostUuid) STATE.currentPostNumericId = String(d.post.id); } } } catch {} }); return orig.apply(this, a); }; }
     async function fetchNumericIdForUuid(uuid) { if (STATE.uuidToIdMap.has(uuid)) return STATE.uuidToIdMap.get(uuid); return dedupedFetch('uuid:' + uuid, () => new Promise(r => { GM_xmlhttpRequest({ method: 'GET', url: SITE.postUrl(uuid), timeout: NET.PAGE_FETCH_TIMEOUT, onload: (res) => { const m1 = res.responseText.match(RE.JSON_ID); if (m1) { setUuidId(uuid, m1[1]); r(m1[1]); return; } const m2 = res.responseText.match(RE.DATA_ID); if (m2) { setUuidId(uuid, m2[1]); r(m2[1]); return; } r(null); }, onerror: () => r(null), ontimeout: () => r(null) }); })); }
     function getHiResUrl(s) { return s?.includes('media.scored.co') ? s.replace(RE.MEDIA_PATH, '/post/') : s; }
     function isImgUrl(u) { return u ? (RE.IMG_EXT.test(u) || u.includes('media.scored.co')) : false; }
@@ -883,6 +889,13 @@
             // NOT (1.1.8 bug: every document mouseover cleared this timer, so
             // the leave-hide kept resetting while the pointer moved).
             document.addEventListener('mouseout', this._hOut = e => {
+                // v1.1.9-R2 (M-1295-1): a box the USER pinned (click/SPACE) must
+                // survive the pointer leaving it. While pinned, _onOver and the
+                // box mouseleave return early, so this 350ms force-hide was never
+                // cancelled and killed the pin ~350ms after leave. User-pinned
+                // dismissal stays with pin-abandon, Escape or explicit close —
+                // the same exemption the scroll handler gives _userPinned.
+                if (this._userPinned) return;
                 const rt = e.relatedTarget;
                 if (rt && rt.closest && rt.closest('#pe-hover-box')) { clearTimeout(this._hideTimer); return; }
                 clearTimeout(this._hideTimer);
@@ -890,7 +903,9 @@
             });
             // v1.1.9: pointer left the window entirely (mouseout with a null
             // relatedTarget lands in the handler above and covers this too).
-            document.addEventListener('mouseleave', this._hLeave = () => this.hide(true));
+            // v1.1.9-R2 (M-1295-1): a USER-pinned box survives the window exit
+            // too — only pin-abandon / Escape / explicit close dismiss it.
+            document.addEventListener('mouseleave', this._hLeave = () => { if (!this._userPinned) this.hide(true); });
             // v1.1.9: tab/window deactivated or hidden — dismiss immediately.
             window.addEventListener('blur', this._hBlur = () => this.hide(true));
             document.addEventListener('visibilitychange', this._hVis = () => { if (document.hidden) this.hide(true); });
@@ -929,8 +944,12 @@
             this.box.addEventListener('mouseleave', () => {
                 this._pointerOverBox = false;
                 if (STATE.hoverPinned || STATE.currentVideo) return;
+                // v1.1.9-R2 (m-1295-3): same SHORT force-hide as the document
+                // mouseout path — the old 1500ms soft hide ran AFTER it and
+                // clobbered the 350ms force timer, so an unpinned box-leave
+                // still took the slow, vetoable path.
                 clearTimeout(this._hideTimer);
-                this._hideTimer = setTimeout(() => this.hide(), 1500);
+                this._hideTimer = setTimeout(() => this.hide(true), HIDE_LEAVE_MS);
             });
             this.box.addEventListener('click', e => {
                 if (e.target.closest('.pe-hover-action')) return;
@@ -938,7 +957,9 @@
                 this._userPinned = STATE.hoverPinned;
                 this._pinAbandonSince = null;
                 this.box.classList.toggle('pe-pinned', STATE.hoverPinned);
-                if (STATE.hoverPinned) this._wantHide = false;
+                // v1.1.9-R2 (M-1295-1): pinning also cancels any leave-hide that
+                // is still pending from the pre-pin pointer movement.
+                if (STATE.hoverPinned) { this._wantHide = false; clearTimeout(this._hideTimer); }
                 showSnack(STATE.hoverPinned ? '📌 Pinned' : 'Unpinned', 'info');
             });
             this.box.addEventListener('wheel', e => {
@@ -1549,7 +1570,10 @@
             if (v) {
                 e.preventDefault();
                 if (document.activeElement === v) v.blur();
-                if (!STATE.hoverPinned && HOVER.box?.classList.contains('pe-visible')) { STATE.hoverPinned = true; HOVER.box.classList.add('pe-pinned'); }
+                // v1.1.9-R2 (M-1295-1): a SPACE pin is a USER pin — it must set
+                // _userPinned so the leave force-hides exempt it, matching the
+                // click path (QA counted both as user pins; 1.1.8 kept both).
+                if (!STATE.hoverPinned && HOVER.box?.classList.contains('pe-visible')) { STATE.hoverPinned = true; HOVER._userPinned = true; HOVER._pinAbandonSince = null; clearTimeout(HOVER._hideTimer); HOVER.box.classList.add('pe-pinned'); }
                 if (v.paused) v.play().catch(() => showSnack('Blocked', 'error')); else v.pause();
             } else { e.preventDefault(); navigatePost(1); }
             return;
@@ -1579,7 +1603,7 @@
     // bar, the observer saw the write, scheduled another scan — a per-frame
     // scan storm for the life of the tab.
     let _lastStatusBarHtml = '';
-    function createStatusBar() { if (STATE.isPostPage) return; if (document.getElementById('pe-status-bar')) { updateStatusBar(); return; } const b = document.createElement('div'); b.id = 'pe-status-bar'; document.body.appendChild(b); updateStatusBar(); setTimeout(() => { if (document.getElementById('gam-status-bar')) b.style.bottom = '48px'; }, 2000); }
+    function createStatusBar() { if (STATE.isPostPage) return; if (document.getElementById('pe-status-bar')) { updateStatusBar(); return; } const b = document.createElement('div'); b.id = 'pe-status-bar'; _lastStatusBarHtml = ''; /* v1.1.9-R2 (m-1295-1): a fresh bar must not inherit the removed bar's memo — updateStatusBar() would skip the identical HTML and leave it blank */ document.body.appendChild(b); updateStatusBar(); setTimeout(() => { if (document.getElementById('gam-status-bar')) b.style.bottom = '48px'; }, 2000); }
     function updateStatusBar() { const b = document.getElementById('pe-status-bar'); if (!b) return; const sn = SITE.isGAW ? 'GAW' : 'PDW'; const html = `<span class="pe-pill-brand">${SCRIPT_NAME} ${VERSION} [${sn}]</span><span class="pe-pill-sep"></span><span class="pe-pill-stat"><b>${STATE.visibleCount}</b> vis</span><span class="pe-pill-stat"><b>${STATE.hiddenCount}</b> hid</span><span class="pe-pill-stat pe-session-stat">${STATE.sessionProcessed} proc</span>${CONFIG.safeMode?'<span class="pe-bar-badge">SAFE</span>':''}${CONFIG.keywords.length?'<span class="pe-bar-badge pe-bar-kw">KW:'+CONFIG.keywords.length+'</span>':''}${CONFIG.blocklist.length?'<span class="pe-bar-badge pe-bar-bl">BL:'+CONFIG.blocklist.length+'</span>':''}<span class="pe-pill-sep"></span><button id="pe-btn-post" class="pe-pill-btn pe-btn-post">POST</button><button id="pe-btn-hrs" class="pe-pill-btn">${CONFIG.maxHours}h</button><button id="pe-btn-safe" class="pe-pill-btn${CONFIG.safeMode?' pe-active':''}">S</button><button id="pe-btn-help" class="pe-pill-btn">?</button><button id="pe-btn-set" class="pe-pill-btn">M</button><button id="pe-btn-dbg" class="pe-pill-btn pe-btn-debug">DBG</button>`; if (html === _lastStatusBarHtml) return; _lastStatusBarHtml = html; b.innerHTML = html; document.getElementById('pe-btn-post').onclick = () => location.href = SITE.submitUrl(); document.getElementById('pe-btn-hrs').onclick = () => { const o = [1,2,4,8,12,24]; CONFIG.maxHours = o[(o.indexOf(CONFIG.maxHours)+1)%o.length]; saveState(); scheduleFullRescan(); showSnack(CONFIG.maxHours+'h', 'info'); }; document.getElementById('pe-btn-safe').onclick = () => { CONFIG.safeMode = !CONFIG.safeMode; scheduleFullRescan(); }; document.getElementById('pe-btn-help').onclick = toggleHelpOverlay; document.getElementById('pe-btn-set').onclick = () => { if (STATE.settingsPanelOpen) closeSettingsPanel(); else openSettingsPanel(); }; document.getElementById('pe-btn-dbg').onclick = captureDebug; }
 
     // Settings panel
@@ -1795,6 +1819,16 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
         document.removeEventListener('keydown', _docKeydown);
         if (_beforeUnloadH) window.removeEventListener('beforeunload', _beforeUnloadH);
         try { HOVER.teardown(); } catch {}
+        // v1.1.9-R2 (m-1295-2): the five leftovers QA-1295 flagged — the window
+        // error listener, the console.error wrapper, the seen-observer plus its
+        // pending _seenTimers, and the XHR send patch all survived teardown and
+        // accumulated across re-injects.
+        try { window.removeEventListener('error', _hWinError); } catch {}
+        try { console.error = origError; } catch {}
+        if (_seenObserver) { try { _seenObserver.disconnect(); } catch {} _seenObserver = null; }
+        for (const _st of _seenTimers.values()) { try { clearTimeout(_st); } catch {} }
+        _seenTimers.clear();
+        if (_origXhrSend) { try { XMLHttpRequest.prototype.send = _origXhrSend; } catch {} _origXhrSend = null; }
         for (const id of ['pe-hover-box', 'pe-status-bar', 'pe-styles', 'pe-snack', 'pe-help-overlay', 'pe-help-backdrop', 'pe-settings-panel', 'pe-settings-backdrop']) {
             try { const el = document.getElementById(id); if (el) el.remove(); } catch {}
         }
