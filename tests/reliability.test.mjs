@@ -46,6 +46,8 @@ const isLivePostPage = loadFn(src, 'isLivePostPage', { normalizePath });
 const shouldAcceptVoteClick = loadFn(src, 'shouldAcceptVoteClick');
 const isPeUiNode = loadFn(src, 'isPeUiNode');
 const mutationBatchIsOnlyExtensionUi = loadFn(src, 'mutationBatchIsOnlyExtensionUi', { isPeUiNode });
+const cleanupInflightLoader = loadFn(src, 'cleanupInflightLoader');
+const resetInflightFlag = loadFn(src, 'resetInflightFlag');
 const upvoteStillInGrace = loadFn(src, 'upvoteStillInGrace');
 const getPostUUID = loadFn(src, 'getPostUUID', { RE });
 const getPostAuthor = loadFn(src, 'getPostAuthor', { RE });
@@ -327,6 +329,26 @@ test('classifyPreviewResponse: null/empty body does not throw', () => {
 test('isGarbageText: normal prose is not garbage; dense replacement chars are', () => {
   assert.equal(isGarbageText('The quick brown fox jumps over the lazy dog.'), false);
   assert.equal(isGarbageText('\uFFFD'.repeat(50)), true);
+});
+
+test('MN-7 cleanupInflightLoader removes the loader and ignores null', () => {
+  let removed = 0;
+  const loader = { remove: () => { removed++; } };
+  assert.equal(cleanupInflightLoader(loader), true);
+  assert.equal(removed, 1);
+  assert.equal(cleanupInflightLoader(null), false);
+  assert.equal(cleanupInflightLoader({ remove: () => { throw new Error('gone'); } }), false);
+});
+
+test('MN-7 resetInflightFlag clears page and api loading flags', () => {
+  const flags = { loading: true, apiLoading: true };
+  assert.equal(resetInflightFlag(flags, 'page'), true);
+  assert.equal(flags.loading, false);
+  assert.equal(flags.apiLoading, true);
+  assert.equal(resetInflightFlag(flags, 'api'), true);
+  assert.equal(flags.apiLoading, false);
+  assert.equal(resetInflightFlag(null, 'page'), false);
+  assert.equal(resetInflightFlag(flags, 'nope'), false);
 });
 
 test('VERSION and manifest stay in lockstep at 1.1.9', async () => {

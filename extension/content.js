@@ -213,6 +213,16 @@
         try { if (typeof scheduleFullRescan === 'function') scheduleFullRescan(); } catch {}
         return true;
     }
+    function cleanupInflightLoader(loader) {
+        if (!loader) return false;
+        try { loader.remove(); return true; } catch { return false; }
+    }
+    function resetInflightFlag(flags, which) {
+        if (!flags || typeof flags !== 'object') return false;
+        if (which === 'page') { flags.loading = false; return true; }
+        if (which === 'api') { flags.apiLoading = false; return true; }
+        return false;
+    }
     function syncUserPageInfiniteScroll() {
         const onUser = isUserProfilePath(window.location.pathname);
         const user = onUser ? userProfileName(window.location.pathname) : '';
@@ -306,11 +316,9 @@
             counter.textContent = `PE: ${totalLoaded} posts loaded` + (allDone ? ' (all)' : ` (page ${pageNum})`);
         }
 
-        function abandonInflight(loader, resetFlag) {
-            try { if (loader) loader.remove(); } catch {}
-            if (resetFlag === 'page') loading = false;
-            if (resetFlag === 'api') { try { resetFlag; } catch {} }
-            return true;
+        function abandonInflight(loader) {
+            cleanupInflightLoader(loader);
+            loading = false;
         }
         async function loadNextPage() {
             if (!onThisProfile() || loading || allDone || !nextUrl) return;
@@ -325,10 +333,10 @@
             try {
                 console.log(`[PE] User page: fetching ${nextUrl}`);
                 const resp = await fetch(nextUrl);
-                if (!onThisProfile()) { abandonInflight(loader, 'page'); return; }
+                if (!onThisProfile()) { abandonInflight(loader); return; }
                 if (!resp.ok) { allDone = true; loader.remove(); loading = false; return; }
                 const html = await resp.text();
-                if (!onThisProfile()) { abandonInflight(loader, 'page'); return; }
+                if (!onThisProfile()) { abandonInflight(loader); return; }
                 const parser = new DOMParser();
                 const doc = parser.parseFromString(html, 'text/html');
                 const newPosts = doc.querySelectorAll('.post');
@@ -369,7 +377,7 @@
                     }
                 }
             } catch (e) {
-                if (!onThisProfile()) { abandonInflight(loader, 'page'); return; }
+                if (!onThisProfile()) { abandonInflight(loader); return; }
                 console.error('[PE] User page load error:', e);
                 loader.remove();
                 allDone = true;
@@ -418,6 +426,10 @@
             const apiBase = `https://${host}`;
             let apiPage = 1;
             let apiLoading = false;
+            function abandonApiInflight(loader) {
+                cleanupInflightLoader(loader);
+                apiLoading = false;
+            }
 
             async function fetchApiPage() {
                 if (!onThisProfile() || apiLoading || allDone) return;
@@ -433,10 +445,10 @@
                     const url = `${apiBase}/api/v2/user/posts.json?user=${encodeURIComponent(username)}&sort=new&page=${apiPage}`;
                     console.log(`[PE] User page API: ${url}`);
                     const resp = await fetch(url);
-                    if (!onThisProfile()) { try { loader.remove(); } catch {} apiLoading = false; return; }
+                    if (!onThisProfile()) { abandonApiInflight(loader); return; }
                     if (!resp.ok) { allDone = true; loader.remove(); apiLoading = false; return; }
                     const data = await resp.json();
-                    if (!onThisProfile()) { try { loader.remove(); } catch {} apiLoading = false; return; }
+                    if (!onThisProfile()) { abandonApiInflight(loader); return; }
                     loader.remove();
 
                     if (!data.posts || data.posts.length === 0) {
@@ -475,7 +487,7 @@
                         }, 200);
                     }
                 } catch (e) {
-                    if (!onThisProfile()) { try { loader?.remove(); } catch {} apiLoading = false; return; }
+                    if (!onThisProfile()) { abandonApiInflight(loader); return; }
                     console.error('[PE] User page API error:', e);
                     loader?.remove();
                     allDone = true;
@@ -1836,7 +1848,9 @@
     document.addEventListener('mouseover', e => { if (!e || !e.target || !e.target.closest) return; const p = e.target.closest('.post'); if (p) { STATE.hoveredPostEl = p; } });
     // Native-arrow vote protection: stamp grace on the user's actual click, not
     // on a later DOM scan that cannot tell hydration from a fresh upvote.
+    let nativeVoteClickFires = 0;
     function onNativeVoteClick(e) {
+        nativeVoteClickFires++;
         try {
             if (!shouldAcceptVoteClick(e) || !e.target) return;
             const dir = voteButtonDirection(e.target);
@@ -2154,7 +2168,7 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
         const hooksOn = (typeof globalThis !== 'undefined' && globalThis.__PE_ENABLE_TEST_HOOK__ === true)
             || (typeof window !== 'undefined' && window.__PE_ENABLE_TEST_HOOK__ === true);
         if (hooksOn) {
-            window.__PE_TEST__ = { preloadImage, cachedPreload, HOVER, STATE, CONFIG, syncUserPageInfiniteScroll, syncPathnameIfChanged, noticeSaveFailed, importConfig, onNativeVoteClick };
+            window.__PE_TEST__ = { preloadImage, cachedPreload, HOVER, STATE, CONFIG, syncUserPageInfiniteScroll, syncPathnameIfChanged, noticeSaveFailed, importConfig, onNativeVoteClick, getNativeVoteClickFires: () => nativeVoteClickFires };
         }
     } catch {}
 

@@ -119,6 +119,12 @@ async function boot({ url = 'https://greatawakening.win/', html, storage = {}, c
   window.chrome = bag.chrome;
   if (claim) window.document.documentElement.setAttribute('data-pe-engine', claim);
   if (owner) window.document.documentElement.setAttribute('data-pe-owner', owner);
+  const clickListeners = [];
+  const origAdd = window.document.addEventListener.bind(window.document);
+  window.document.addEventListener = function(type, fn, opts) {
+    if (type === 'click') clickListeners.push({ fn, opts });
+    return origAdd(type, fn, opts);
+  };
   window.eval(CONTENT);
   const start = Date.now();
   while (Date.now() - start < 8000) {
@@ -130,7 +136,7 @@ async function boot({ url = 'https://greatawakening.win/', html, storage = {}, c
   }
   // init() waits up to ~5s for posts; give the first scan a beat after hydrate.
   await new Promise(r => setTimeout(r, 250));
-  return { dom, window, store: bag.store, runtime: bag.runtime, fetches };
+  return { dom, window, store: bag.store, runtime: bag.runtime, fetches, clickListeners };
 }
 
 function shutdown(ctx) {
@@ -537,5 +543,48 @@ test('boot: MN-6 trusted unmodified left click records upvote grace', async () =
     assert.equal(window.__PE_TEST__.STATE.upvotedIDs.has('uuid0'), true);
     const ts = window.__PE_TEST__.STATE.upvoteTimestamps.get('uuid0');
     assert.ok(ts && Date.now() - ts < 5000);
+  } finally { shutdown(ctx); }
+});
+
+test('boot: MN-8 document click listener is registered and fires onNativeVoteClick', async () => {
+  const ctx = await boot();
+  const { window, clickListeners } = ctx;
+  try {
+    const registered = clickListeners.find(l => l.fn === window.__PE_TEST__.onNativeVoteClick);
+    assert.ok(registered, 'onNativeVoteClick must be registered on document');
+    assert.equal(registered.opts, true);
+    const before = window.__PE_TEST__.getNativeVoteClickFires();
+    const up = window.document.querySelector('.post a[data-direction="up"]');
+    up.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    assert.equal(window.__PE_TEST__.getNativeVoteClickFires(), before + 1);
+  } finally { shutdown(ctx); }
+});
+
+test('boot: MN-7 inflight profile loader is removed after leaving /u/', async () => {
+  let release;
+  const held = new Promise(r => { release = r; });
+  const ctx = await boot({
+    url: 'https://greatawakening.win/u/alice/',
+    html: feedHtml(40, 1),
+    fetchImpl: async (u) => {
+      if (String(u).includes('/api/v2/user/posts.json')) {
+        await held;
+        return { ok: true, json: async () => ({ posts: [] }) };
+      }
+      throw new Error('offline test: fetch blocked');
+    },
+  });
+  const { window, fetches } = ctx;
+  try {
+    const start = Date.now();
+    while (Date.now() - start < 3000 && !fetches.some(u => u.includes('/api/v2/user/posts.json'))) {
+      await new Promise(r => setTimeout(r, 40));
+    }
+    assert.ok(window.document.querySelector('.pe-up-loader'), 'loader should be visible while fetch is held');
+    window.history.pushState({}, '', '/');
+    await new Promise(r => setTimeout(r, 400));
+    release();
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(window.document.querySelectorAll('.pe-up-loader').length, 0);
   } finally { shutdown(ctx); }
 });
