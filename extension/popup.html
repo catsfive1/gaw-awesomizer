@@ -46,6 +46,23 @@
     white-space: nowrap;
   }
   .body { padding: 8px 10px 10px; }
+  .save-error {
+    display: none;
+    border: 1px solid var(--red);
+    color: #ff8389;
+    background: #2a1215;
+    padding: 4px 6px;
+    margin-bottom: 6px;
+    font-size: 11px;
+    line-height: 16px;
+  }
+  .save-error.show { display: block; }
+  .hint, .note {
+    color: var(--text3);
+    font-size: 10px;
+    line-height: 14px;
+    margin: 0 0 6px;
+  }
   .stats-row {
     display: flex;
     gap: 4px;
@@ -68,7 +85,7 @@
     padding: 2px 0;
     border-bottom: 1px solid #262626;
   }
-  .row span { color: var(--text2); }
+  .row label { color: var(--text2); cursor: pointer; }
   .toggle {
     width: 28px;
     height: 14px;
@@ -90,6 +107,12 @@
   }
   .toggle:checked { background: var(--green); border-color: var(--green); }
   .toggle:checked::after { left: 15px; background: #fff; }
+  .toggle:focus-visible,
+  .btn:focus-visible,
+  .hr-btn:focus-visible {
+    outline: 2px solid #0f62fe;
+    outline-offset: 1px;
+  }
   .hours {
     display: flex;
     gap: 3px;
@@ -118,8 +141,15 @@
     margin-top: 6px;
     padding: 0 8px;
   }
-  .btn:hover { background: var(--bg3); }
+  .btn:hover:not(:disabled) { background: var(--bg3); }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn:disabled,
+  .btn.primary:disabled {
+    background: var(--bg2);
+    border-color: var(--border);
+    color: var(--text3);
+    cursor: default;
+  }
   .footer {
     padding: 6px 10px;
     border-top: 1px solid var(--border);
@@ -139,15 +169,18 @@
     <div class="chip" id="siteChip">Active on GAW / PDW</div>
   </div>
   <div class="body" id="body">
+    <div class="save-error" id="saveError" role="alert">Settings not saved</div>
+    <div class="hint" id="tabHint" hidden></div>
+    <div class="note" id="divergeNote" hidden>Showing GAW settings; changes apply to both</div>
     <div class="stats-row">
       <div class="stat"><b id="visCount">—</b><span>Visible</span></div>
       <div class="stat"><b id="hidCount">—</b><span>Hidden</span></div>
       <div class="stat"><b id="hrsCount">8h</b><span>Age filter</span></div>
     </div>
-    <div class="row"><span>Enabled</span><input type="checkbox" class="toggle" id="enabledToggle" checked></div>
-    <div class="row"><span>Hide upvoted</span><input type="checkbox" class="toggle" id="hideUpToggle" checked></div>
-    <div class="row"><span>Hide downvoted</span><input type="checkbox" class="toggle" id="hideDownToggle" checked></div>
-    <div class="row"><span>Hover zoom</span><input type="checkbox" class="toggle" id="hoverToggle" checked></div>
+    <div class="row"><label for="enabledToggle">Enabled</label><input type="checkbox" class="toggle" id="enabledToggle" aria-label="Enabled" checked></div>
+    <div class="row"><label for="hideUpToggle">Hide upvoted</label><input type="checkbox" class="toggle" id="hideUpToggle" aria-label="Hide upvoted" checked></div>
+    <div class="row"><label for="hideDownToggle">Hide downvoted</label><input type="checkbox" class="toggle" id="hideDownToggle" aria-label="Hide downvoted" checked></div>
+    <div class="row"><label for="hoverToggle">Hover zoom</label><input type="checkbox" class="toggle" id="hoverToggle" aria-label="Hover zoom" checked></div>
     <div class="hours" id="hoursRow">
       <button class="hr-btn" data-h="1">1h</button>
       <button class="hr-btn" data-h="2">2h</button>
@@ -158,6 +191,7 @@
     </div>
     <button class="btn primary" id="openSettings">Open Settings Panel</button>
     <button class="btn" id="openHelp">Show Keyboard Shortcuts</button>
+    <div class="hint" id="actionHint" hidden>Open greatawakening.win or patriots.win to use these</div>
   </div>
   <div class="footer">Power User for GAW + PDW</div>
   <script src="popup.js"></script>
