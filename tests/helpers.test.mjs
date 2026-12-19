@@ -33,9 +33,14 @@ function extractRE(src) {
 const RE = extractRE(src);
 
 // ─── getPostAge ─────────────────────────────────────────────────────────────
-// Reads time[datetime] attr OR parses age-text ("3 hours", "2 days").
-// References RE.AGE_TEXT so we inject the extracted RE object.
-const getPostAge = loadFn(src, 'getPostAge', { RE });
+// Reads data-created / time[datetime] / time[title] / age-text.
+// Since v1.1.8 getPostAge delegates to hoursFromDate / hoursFromRelative —
+// slice those from the same REAL source and inject them too.
+const ageGlobals = {};
+for (const helper of ['hoursFromDate', 'hoursFromRelative']) {
+  if (new RegExp('function\\s+' + helper + '\\s*\\(').test(src)) ageGlobals[helper] = loadFn(src, helper, { RE });
+}
+const getPostAge = loadFn(src, 'getPostAge', { RE, ...ageGlobals });
 
 test('getPostAge: returns hours from time[datetime] element', () => {
   // Build a fake post element with a <time> child

@@ -97,6 +97,12 @@ function classifyPreviewResponse(buffer, contentTypeHeader) {
   // Declared non-text types: report by kind, decode nothing.
   if (/^image\//.test(mime)) return { kind: 'image', contentType: mime };
   if (/^(video|audio)\//.test(mime)) return { kind: 'binary', contentType: mime };
+  // octet-stream / missing type: sniff magic FIRST so a PNG served as
+  // application/octet-stream is still an image, not a generic binary blob.
+  if (!mime || mime === 'application/octet-stream') {
+    const sniffedUnknown = sniffMagicBytes(bytes);
+    if (sniffedUnknown) return sniffedUnknown;
+  }
   if (/^(?:application\/(?:pdf|octet-stream|zip|x-zip-compressed|gzip|x-gzip|x-tar|tar|wasm|x-msdownload|x-shockwave-flash|x-7z-compressed|x-rar-compressed|rar|x-compress|compress|msword|vnd\.ms-[\w.]+|vnd\.openxmlformats-officedocument\.[\w.]+))/.test(mime)) return { kind: 'binary', contentType: mime };
 
   // Text-ish allowlist (or no/unknown type: try the magic bytes first).
@@ -129,23 +135,31 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || msg.type !== 'FOXY_FETCH') return false;
 
   const { url, method, headers, timeout } = msg;
+  const reply = (payload) => { try { sendResponse(payload); } catch {} };
+  if (!url || typeof url !== 'string') {
+    reply({ ok: false, error: 'network' });
+    return false;
+  }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout || 12000);
+  const ms = Number(timeout) > 0 ? Number(timeout) : 12000;
+  const timer = setTimeout(() => controller.abort(), ms);
 
   fetch(url, { method: method || 'GET', headers: headers || undefined, signal: controller.signal })
     .then(async (res) => {
-      clearTimeout(timer);
+      // Keep the abort timer armed until the BODY is fully read. Clearing it
+      // after headers let a hung arrayBuffer() stall hover-preview forever.
       const buffer = await res.arrayBuffer();
+      clearTimeout(timer);
       const ct = res.headers.get('content-type');
       const cls = classifyPreviewResponse(buffer, ct);
       const payload = { ok: res.status >= 200 && res.status < 400, status: res.status, kind: cls.kind, contentType: cls.contentType || ct || '' };
       if (cls.text !== undefined) payload.text = cls.text;
-      sendResponse(payload);
+      reply(payload);
     })
     .catch((err) => {
       clearTimeout(timer);
       const isAbort = err && err.name === 'AbortError';
-      sendResponse({ ok: false, error: isAbort ? 'timeout' : 'network' });
+      reply({ ok: false, error: isAbort ? 'timeout' : 'network' });
     });
 
   return true; // keep the message channel open for the async sendResponse
