@@ -241,7 +241,7 @@
         const host = window.location.hostname;
         const base = `https://${host}`;
 
-        let loading = false;
+        const pageFlags = { loading: false };
         let allDone = false;
         let postsContainer = null;
         let nextUrl = null;
@@ -318,11 +318,11 @@
 
         function abandonInflight(loader) {
             cleanupInflightLoader(loader);
-            loading = false;
+            resetInflightFlag(pageFlags, 'page');
         }
         async function loadNextPage() {
-            if (!onThisProfile() || loading || allDone || !nextUrl) return;
-            loading = true;
+            if (!onThisProfile() || pageFlags.loading || allDone || !nextUrl) return;
+            pageFlags.loading = true;
 
             const loader = document.createElement('div');
             loader.className = 'pe-up-loader';
@@ -334,7 +334,7 @@
                 console.log(`[PE] User page: fetching ${nextUrl}`);
                 const resp = await fetch(nextUrl);
                 if (!onThisProfile()) { abandonInflight(loader); return; }
-                if (!resp.ok) { allDone = true; loader.remove(); loading = false; return; }
+                if (!resp.ok) { allDone = true; loader.remove(); pageFlags.loading = false; return; }
                 const html = await resp.text();
                 if (!onThisProfile()) { abandonInflight(loader); return; }
                 const parser = new DOMParser();
@@ -382,7 +382,7 @@
                 loader.remove();
                 allDone = true;
             }
-            loading = false;
+            pageFlags.loading = false;
         }
 
         function start() {
@@ -425,15 +425,15 @@
         async function loadViaApi() {
             const apiBase = `https://${host}`;
             let apiPage = 1;
-            let apiLoading = false;
+            const apiFlags = { apiLoading: false };
             function abandonApiInflight(loader) {
                 cleanupInflightLoader(loader);
-                apiLoading = false;
+                resetInflightFlag(apiFlags, 'api');
             }
 
             async function fetchApiPage() {
-                if (!onThisProfile() || apiLoading || allDone) return;
-                apiLoading = true;
+                if (!onThisProfile() || apiFlags.apiLoading || allDone) return;
+                apiFlags.apiLoading = true;
 
                 const loader = document.createElement('div');
                 loader.className = 'pe-up-loader';
@@ -446,7 +446,7 @@
                     console.log(`[PE] User page API: ${url}`);
                     const resp = await fetch(url);
                     if (!onThisProfile()) { abandonApiInflight(loader); return; }
-                    if (!resp.ok) { allDone = true; loader.remove(); apiLoading = false; return; }
+                    if (!resp.ok) { allDone = true; loader.remove(); apiFlags.apiLoading = false; return; }
                     const data = await resp.json();
                     if (!onThisProfile()) { abandonApiInflight(loader); return; }
                     loader.remove();
@@ -492,7 +492,7 @@
                     loader?.remove();
                     allDone = true;
                 }
-                apiLoading = false;
+                apiFlags.apiLoading = false;
             }
 
             fetchMore = fetchApiPage;
@@ -509,7 +509,7 @@
         }
 
         function onScrollAny() {
-            if (!onThisProfile() || allDone || loading) return;
+            if (!onThisProfile() || allDone || pageFlags.loading) return;
             if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 800) {
                 if (fetchMore) fetchMore();
             }
