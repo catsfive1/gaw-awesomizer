@@ -98,7 +98,7 @@
                 bindOwnerPing();
                 return true;
             }
-            if (claimed === ENGINE_CLAIM && pingLiveOwner()) {
+            if ((claimed === ENGINE_CLAIM || (owner && owner !== ENGINE_OWNER_ID)) && pingLiveOwner()) {
                 console.log(`[PE] ${VERSION} standing down at load — live owner answered ping`);
                 return false;
             }
@@ -204,6 +204,15 @@
     // do directly without the background relay.
     // =========================================================================
     let _userScrollCtl = null;
+    let _lastPathname = '';
+    function syncPathnameIfChanged() {
+        const now = normalizePath(window.location.pathname);
+        if (_lastPathname && now === _lastPathname) return false;
+        _lastPathname = now;
+        try { syncUserPageInfiniteScroll(); } catch {}
+        try { if (typeof scheduleFullRescan === 'function') scheduleFullRescan(); } catch {}
+        return true;
+    }
     function syncUserPageInfiniteScroll() {
         const onUser = isUserProfilePath(window.location.pathname);
         const user = onUser ? userProfileName(window.location.pathname) : '';
@@ -297,6 +306,12 @@
             counter.textContent = `PE: ${totalLoaded} posts loaded` + (allDone ? ' (all)' : ` (page ${pageNum})`);
         }
 
+        function abandonInflight(loader, resetFlag) {
+            try { if (loader) loader.remove(); } catch {}
+            if (resetFlag === 'page') loading = false;
+            if (resetFlag === 'api') { try { resetFlag; } catch {} }
+            return true;
+        }
         async function loadNextPage() {
             if (!onThisProfile() || loading || allDone || !nextUrl) return;
             loading = true;
@@ -310,8 +325,10 @@
             try {
                 console.log(`[PE] User page: fetching ${nextUrl}`);
                 const resp = await fetch(nextUrl);
+                if (!onThisProfile()) { abandonInflight(loader, 'page'); return; }
                 if (!resp.ok) { allDone = true; loader.remove(); loading = false; return; }
                 const html = await resp.text();
+                if (!onThisProfile()) { abandonInflight(loader, 'page'); return; }
                 const parser = new DOMParser();
                 const doc = parser.parseFromString(html, 'text/html');
                 const newPosts = doc.querySelectorAll('.post');
@@ -352,6 +369,7 @@
                     }
                 }
             } catch (e) {
+                if (!onThisProfile()) { abandonInflight(loader, 'page'); return; }
                 console.error('[PE] User page load error:', e);
                 loader.remove();
                 allDone = true;
@@ -415,8 +433,10 @@
                     const url = `${apiBase}/api/v2/user/posts.json?user=${encodeURIComponent(username)}&sort=new&page=${apiPage}`;
                     console.log(`[PE] User page API: ${url}`);
                     const resp = await fetch(url);
+                    if (!onThisProfile()) { try { loader.remove(); } catch {} apiLoading = false; return; }
                     if (!resp.ok) { allDone = true; loader.remove(); apiLoading = false; return; }
                     const data = await resp.json();
+                    if (!onThisProfile()) { try { loader.remove(); } catch {} apiLoading = false; return; }
                     loader.remove();
 
                     if (!data.posts || data.posts.length === 0) {
@@ -455,6 +475,7 @@
                         }, 200);
                     }
                 } catch (e) {
+                    if (!onThisProfile()) { try { loader?.remove(); } catch {} apiLoading = false; return; }
                     console.error('[PE] User page API error:', e);
                     loader?.remove();
                     allDone = true;
@@ -1268,6 +1289,7 @@
                 try {
                     if (location.pathname !== lastPath) {
                         lastPath = location.pathname;
+                        try { syncPathnameIfChanged(); } catch {}
                         if (this.box && this.box.classList.contains('pe-visible')) this.hide(true);
                         return;
                     }
@@ -1739,7 +1761,7 @@
         if (CONFIG.enabled && hide) { p.classList.add('pe-hidden'); return true; } else { p.classList.remove('pe-hidden'); return false; }
     }
 
-    function _doScanFeed(full) { if (!STATE.isHydrated) return; const t0 = performance.now(); const posts = document.querySelectorAll('.post'); const now = Date.now(); let vis = 0, hid = 0, nc = 0; const doFull = full || STATE.filterDirty; STATE.filterDirty = false; posts.forEach(p => { try { const u = getPostUUID(p); if (!u) return; if (!p.dataset.peTweaked) { p.dataset.peTweaked = '1'; _decoratePost(p, u); nc++; if (_filterPost(p, u, now)) hid++; else vis++; } else if (doFull) { if (_filterPost(p, u, now)) hid++; else vis++; } else { if (p.classList.contains('pe-hidden')) hid++; else vis++; } } catch (e) { if (CONFIG.debugMode) console.log('[PE] scan post failed', e && e.message); } });
+    function _doScanFeed(full) { if (!STATE.isHydrated) return; try { syncPathnameIfChanged(); } catch {} const t0 = performance.now(); const posts = document.querySelectorAll('.post'); const now = Date.now(); let vis = 0, hid = 0, nc = 0; const doFull = full || STATE.filterDirty; STATE.filterDirty = false; posts.forEach(p => { try { const u = getPostUUID(p); if (!u) return; if (!p.dataset.peTweaked) { p.dataset.peTweaked = '1'; _decoratePost(p, u); nc++; if (_filterPost(p, u, now)) hid++; else vis++; } else if (doFull) { if (_filterPost(p, u, now)) hid++; else vis++; } else { if (p.classList.contains('pe-hidden')) hid++; else vis++; } } catch (e) { if (CONFIG.debugMode) console.log('[PE] scan post failed', e && e.message); } });
         STATE.visibleCount = vis; STATE.hiddenCount = hid; STATE.visiblePosts = getVisiblePosts(); _lastScanMs = Math.round((performance.now()-t0)*100)/100; STATE.scanStats = { total: posts.length, newPosts: nc, filtered: doFull ? posts.length : nc, decorated: nc, lastMs: _lastScanMs }; updateStatusBar(); saveState(); }
 
     // =========================================================================
@@ -1814,7 +1836,7 @@
     document.addEventListener('mouseover', e => { if (!e || !e.target || !e.target.closest) return; const p = e.target.closest('.post'); if (p) { STATE.hoveredPostEl = p; } });
     // Native-arrow vote protection: stamp grace on the user's actual click, not
     // on a later DOM scan that cannot tell hydration from a fresh upvote.
-    document.addEventListener('click', e => {
+    function onNativeVoteClick(e) {
         try {
             if (!shouldAcceptVoteClick(e) || !e.target) return;
             const dir = voteButtonDirection(e.target);
@@ -1863,7 +1885,8 @@
             };
             settle();
         } catch {}
-    }, true);
+    }
+    document.addEventListener('click', onNativeVoteClick, true);
     document.addEventListener('keydown', e => {
         if (!e || !e.target) return;
         if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) return;
@@ -2012,11 +2035,8 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
         // run a second #pe-hover-box alongside this one. The DOM IS shared —
         // claim it; if another engine already claimed, this load stands down.
         try {
-            const owner = document.documentElement.getAttribute('data-pe-owner');
-            if (owner && owner !== ENGINE_OWNER_ID) {
-                console.log(`[PE] ${VERSION} standing down — another live owner holds this page`);
-                return;
-            }
+            // A page script can spoof data-pe-owner. Ping first; take over if
+            // no live owner answers, same as the reload path.
             if (!claimEngineOrStandDown()) return;
         } catch {}
         console.log(`[PE] ${SCRIPT_NAME} ${VERSION} | ${SITE.host} [${SITE.siteKey}] | per-site config`);
@@ -2066,18 +2086,20 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
         const sk = 'pe_scroll_' + window.location.pathname.replace(/[^a-z0-9]/gi, '_').substring(0, 50);
         window.addEventListener('beforeunload', () => GM_setValue(sk, window.scrollY));
         const ss = asFiniteNumber(GM_getValue(sk, 0), 0); if (ss > 0 && !isLivePostPage()) setTimeout(() => window.scrollTo(0, ss), 300);
-        const onSpaNav = () => { try { syncUserPageInfiniteScroll(); scheduleFullRescan(); } catch {} };
+        const onSpaNav = () => { try { syncPathnameIfChanged(); } catch {} };
         window.addEventListener('popstate', onSpaNav);
-        try {
-            const wrapHist = (fn) => function() { const ret = fn.apply(this, arguments); try { onSpaNav(); } catch {} return ret; };
-            history.pushState = wrapHist(history.pushState.bind(history));
-            history.replaceState = wrapHist(history.replaceState.bind(history));
-        } catch {}
+        window.addEventListener('hashchange', onSpaNav);
+        // Isolated content-script worlds cannot see the page router's
+        // history.pushState. Detect location.pathname changes from the
+        // observer, scan loop, watchdog, and a short heartbeat instead.
+        _lastPathname = normalizePath(window.location.pathname);
+        setInterval(() => { try { syncPathnameIfChanged(); } catch {} }, 250);
         // Observe the document root so SPA replacements of <main> are still seen.
         // Skip a rescan ONLY when EVERY added/removed node in the batch is our UI.
         const feedRoot = document.documentElement || document.body;
         new MutationObserver(muts => {
             try {
+                syncPathnameIfChanged();
                 if (mutationBatchIsOnlyExtensionUi(muts)) return;
                 scheduleScan();
             } catch {}
@@ -2129,7 +2151,11 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
     });
 
     try {
-        window.__PE_TEST__ = { preloadImage, cachedPreload, HOVER, STATE, CONFIG, syncUserPageInfiniteScroll, noticeSaveFailed, importConfig };
+        const hooksOn = (typeof globalThis !== 'undefined' && globalThis.__PE_ENABLE_TEST_HOOK__ === true)
+            || (typeof window !== 'undefined' && window.__PE_ENABLE_TEST_HOOK__ === true);
+        if (hooksOn) {
+            window.__PE_TEST__ = { preloadImage, cachedPreload, HOVER, STATE, CONFIG, syncUserPageInfiniteScroll, syncPathnameIfChanged, noticeSaveFailed, importConfig, onNativeVoteClick };
+        }
     } catch {}
 
     init();

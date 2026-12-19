@@ -99,7 +99,7 @@ function feedHtml(n, ageHours = 1) {
   return `<!DOCTYPE html><html><head></head><body><main>${posts}</main></body></html>`;
 }
 
-async function boot({ url = 'https://greatawakening.win/', html, storage = {}, claim = null, failWrites = false, fetchImpl = null, preloadTimeoutMs = null } = {}) {
+async function boot({ url = 'https://greatawakening.win/', html, storage = {}, claim = null, owner = null, failWrites = false, fetchImpl = null, preloadTimeoutMs = null, enableTestHook = true } = {}) {
   const dom = new JSDOM(html || feedHtml(40, 1), {
     url,
     pretendToBeVisual: true,
@@ -114,13 +114,16 @@ async function boot({ url = 'https://greatawakening.win/', html, storage = {}, c
     throw new Error('offline test: fetch blocked');
   };
   if (preloadTimeoutMs) window.__PE_PRELOAD_TIMEOUT_MS = preloadTimeoutMs;
+  if (enableTestHook) window.__PE_ENABLE_TEST_HOOK__ = true;
   const bag = makeChrome(storage, { failWrites });
   window.chrome = bag.chrome;
   if (claim) window.document.documentElement.setAttribute('data-pe-engine', claim);
+  if (owner) window.document.documentElement.setAttribute('data-pe-owner', owner);
   window.eval(CONTENT);
   const start = Date.now();
   while (Date.now() - start < 8000) {
     if (claim && claim !== 'awesomizer') break;
+    if (!enableTestHook && window.document.getElementById('pe-status-bar')) break;
     if (window.document.getElementById('pe-status-bar')) break;
     if (window.document.querySelector('.post[data-pe-tweaked]')) break;
     await new Promise(r => setTimeout(r, 50));
@@ -438,5 +441,101 @@ test('boot: fetch is never used against a live host', async () => {
   const ctx = await boot();
   try {
     await assert.rejects(() => ctx.window.fetch('https://greatawakening.win/'), /offline test/);
+  } finally { shutdown(ctx); }
+});
+
+test('boot: MJ-2a delayed profile fetch after leaving /u/ appends 0 profile posts', async () => {
+  let release;
+  const held = new Promise(r => { release = r; });
+  const ctx = await boot({
+    url: 'https://greatawakening.win/u/alice/',
+    html: feedHtml(40, 1),
+    fetchImpl: async (u) => {
+      if (String(u).includes('/api/v2/user/posts.json')) {
+        await held;
+        return {
+          ok: true,
+          json: async () => ({ posts: [{ uuid: 'profX', id: 9, title: 'SHOULD NOT APPEND', created: 1, score: 1, comment_count: 0 }] }),
+        };
+      }
+      throw new Error('offline test: fetch blocked');
+    },
+  });
+  const { window, fetches } = ctx;
+  try {
+    const start = Date.now();
+    while (Date.now() - start < 3000 && !fetches.some(u => u.includes('/api/v2/user/posts.json'))) {
+      await new Promise(r => setTimeout(r, 40));
+    }
+    assert.ok(fetches.some(u => u.includes('/api/v2/user/posts.json')), 'profile fetch should start');
+    window.history.pushState({}, '', '/');
+    await new Promise(r => setTimeout(r, 400));
+    release();
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(window.document.querySelectorAll('.pe-api-post').length, 0);
+    assert.equal([...window.document.querySelectorAll('.post')].some(p => (p.textContent || '').includes('SHOULD NOT APPEND')), false);
+  } finally { shutdown(ctx); }
+});
+
+test('boot: MJ-2b pathname change without history methods tears down and restarts /u/ scroll', async () => {
+  const ctx = await boot({
+    url: 'https://greatawakening.win/u/alice/',
+    html: feedHtml(40, 1),
+  });
+  const { window, dom } = ctx;
+  try {
+    await new Promise(r => setTimeout(r, 400));
+    assert.ok(window.document.getElementById('pe-up-style'));
+    const push = window.history.pushState;
+    const replace = window.history.replaceState;
+    dom.reconfigure({ url: 'https://greatawakening.win/' });
+    assert.equal(window.history.pushState, push);
+    assert.equal(window.history.replaceState, replace);
+    await new Promise(r => setTimeout(r, 500));
+    assert.equal(window.location.pathname, '/');
+    assert.equal(window.document.getElementById('pe-up-style'), null);
+    assert.equal(window.document.getElementById('pe-up-counter'), null);
+    dom.reconfigure({ url: 'https://greatawakening.win/u/bob/' });
+    await new Promise(r => setTimeout(r, 500));
+    assert.ok(window.document.getElementById('pe-up-style'), 're-entering /u/ without history methods must restart scroll');
+  } finally { shutdown(ctx); }
+});
+
+test('boot: MN-5 spoofed data-pe-owner without a live owner does not disable the extension', async () => {
+  const ctx = await boot({ claim: 'awesomizer', owner: 'spoofed-page-script' });
+  try {
+    assert.equal(ctx.window.document.querySelectorAll('#pe-status-bar').length, 1);
+    assert.notEqual(ctx.window.document.documentElement.getAttribute('data-pe-owner'), 'spoofed-page-script');
+  } finally { shutdown(ctx); }
+});
+
+test('boot: MN-6 production build does not expose __PE_TEST__', async () => {
+  const ctx = await boot({ enableTestHook: false });
+  try {
+    assert.equal(ctx.window.__PE_TEST__, undefined);
+    assert.equal(ctx.window.document.querySelectorAll('#pe-status-bar').length, 1);
+  } finally { shutdown(ctx); }
+});
+
+test('boot: MN-6 trusted unmodified left click records upvote grace', async () => {
+  const ctx = await boot({
+    storage: { pe_config_gaw: { enabled: true, hideUpvoted: true, maxHours: 0, hideDownvoted: false } },
+  });
+  const { window } = ctx;
+  try {
+    const post = window.document.querySelector('.post');
+    const up = post.querySelector('a[data-direction="up"]');
+    window.__PE_TEST__.onNativeVoteClick({
+      isTrusted: true, button: 0, target: up,
+      ctrlKey: false, metaKey: false, shiftKey: false, altKey: false,
+    });
+    up.classList.add('active');
+    await new Promise(r => setTimeout(r, 800));
+    window.document.querySelector('main').appendChild(window.document.createElement('div'));
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(post.classList.contains('pe-hidden'), false, 'trusted click + .active must keep grace');
+    assert.equal(window.__PE_TEST__.STATE.upvotedIDs.has('uuid0'), true);
+    const ts = window.__PE_TEST__.STATE.upvoteTimestamps.get('uuid0');
+    assert.ok(ts && Date.now() - ts < 5000);
   } finally { shutdown(ctx); }
 });
