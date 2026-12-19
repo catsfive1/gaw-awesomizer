@@ -2151,6 +2151,15 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
             sendResponse({ enabled: CONFIG.enabled });
             return true;
         }
+        if (msg.type === 'FOXY_SET_CONFIG') {
+            const patch = msg.config && typeof msg.config === 'object' ? msg.config : {};
+            CONFIG = sanitizeConfig({ ...CONFIG, ...patch });
+            CONFIG.safeMode = false;
+            saveState();
+            scheduleFullRescan();
+            sendResponse({ ok: true, enabled: CONFIG.enabled, maxHours: CONFIG.maxHours });
+            return true;
+        }
         if (msg.type === 'FOXY_OPEN_SETTINGS') {
             openSettingsPanel();
             sendResponse({ ok: true });
@@ -2163,6 +2172,17 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
         }
         return false;
     });
+
+    try {
+        chrome.storage.onChanged.addListener((changes, area) => {
+            if (area !== 'local' || !changes) return;
+            const next = changes[CONFIG_STORAGE_KEY] && changes[CONFIG_STORAGE_KEY].newValue;
+            if (!next) return;
+            CONFIG = sanitizeConfig(next);
+            CONFIG.safeMode = false;
+            try { scheduleFullRescan(); } catch {}
+        });
+    } catch {}
 
     try {
         const hooksOn = (typeof globalThis !== 'undefined' && globalThis.__PE_ENABLE_TEST_HOOK__ === true)

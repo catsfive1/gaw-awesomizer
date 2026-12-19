@@ -27,9 +27,11 @@ function makeChrome(storageSeed = {}, opts = {}) {
   return {
     store,
     runtime,
+    listeners,
     chrome: {
       runtime,
       storage: {
+        onChanged: { addListener: () => {} },
         local: {
           get: async (keys) => {
             if (keys == null) return { ...store };
@@ -136,7 +138,7 @@ async function boot({ url = 'https://greatawakening.win/', html, storage = {}, c
   }
   // init() waits up to ~5s for posts; give the first scan a beat after hydrate.
   await new Promise(r => setTimeout(r, 250));
-  return { dom, window, store: bag.store, runtime: bag.runtime, fetches, clickListeners };
+  return { dom, window, store: bag.store, runtime: bag.runtime, listeners: bag.listeners, fetches, clickListeners };
 }
 
 function shutdown(ctx) {
@@ -586,5 +588,32 @@ test('boot: MN-7 inflight profile loader is removed after leaving /u/', async ()
     release();
     await new Promise(r => setTimeout(r, 200));
     assert.equal(window.document.querySelectorAll('.pe-up-loader').length, 0);
+  } finally { shutdown(ctx); }
+});
+
+test('boot: popup FOXY_GET_STATUS and FOXY_SET_CONFIG talk to the live tab', async () => {
+  const ctx = await boot({
+    storage: { pe_config_gaw: { enabled: true, hideUpvoted: true, maxHours: 8, hideDownvoted: true } },
+  });
+  const { window, listeners } = ctx;
+  try {
+    assert.ok(listeners.length >= 1, 'content script should register a runtime message listener');
+    const handler = listeners[listeners.length - 1];
+    const status = await new Promise((resolve) => {
+      handler({ type: 'FOXY_GET_STATUS' }, {}, resolve);
+    });
+    assert.equal(status.enabled, true);
+    assert.equal(typeof status.visible, 'number');
+    assert.equal(typeof status.hidden, 'number');
+    assert.equal(status.maxHours, 8);
+    const applied = await new Promise((resolve) => {
+      handler({ type: 'FOXY_SET_CONFIG', config: { enabled: false, maxHours: 2 } }, {}, resolve);
+    });
+    assert.equal(applied.ok, true);
+    const after = await new Promise((resolve) => {
+      handler({ type: 'FOXY_GET_STATUS' }, {}, resolve);
+    });
+    assert.equal(after.enabled, false);
+    assert.equal(after.maxHours, 2);
   } finally { shutdown(ctx); }
 });

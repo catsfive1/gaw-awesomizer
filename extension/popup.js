@@ -2,66 +2,134 @@
   const manifest = chrome.runtime.getManifest();
   document.getElementById('version').textContent = 'v' + manifest.version;
 
-  const body = document.getElementById('body');
-  const SITE_RE = /^https?:\/\/(greatawakening\.win|patriots\.win)\//i;
+  const SITE_RE = /^https?:\/\/((?:www\.)?greatawakening\.win|(?:www\.)?patriots\.win)(?:\/|$)/i;
+  const DEFAULTS = {
+    enabled: true, maxHours: 8, hideUpvoted: true, hideDownvoted: true, hoverZoom: true,
+  };
 
-  function renderNotOnSite() {
-    body.innerHTML = `
-      <div class="empty">GAW Awesomizer runs on greatawakening.win and patriots.win.<br>Open either site to see live status here.</div>
-      <button class="btn primary" id="goGaw">Go to greatawakening.win</button>
-      <button class="btn" id="goPdw">Go to patriots.win</button>
-    `;
-    document.getElementById('goGaw').onclick = () => {
-      chrome.tabs.create({ url: 'https://greatawakening.win/' });
-      window.close();
-    };
-    document.getElementById('goPdw').onclick = () => {
-      chrome.tabs.create({ url: 'https://patriots.win/' });
-      window.close();
+  function asObject(v) {
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+  }
+  function asBool(v, def) {
+    if (typeof v === 'boolean') return v;
+    if (v === 1 || v === 'true' || v === '1') return true;
+    if (v === 0 || v === 'false' || v === '0' || v === '') return false;
+    return def;
+  }
+  function asHours(v) {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : DEFAULTS.maxHours;
+  }
+  function siteKeyFromUrl(url) {
+    if (!url || !SITE_RE.test(url)) return null;
+    return /patriots\.win/i.test(url) ? 'pdw' : 'gaw';
+  }
+  function readConfig(store, siteKey) {
+    const keys = siteKey
+      ? ['pe_config_' + siteKey, 'pe_config']
+      : ['pe_config_gaw', 'pe_config_pdw', 'pe_config'];
+    let raw = null;
+    for (const k of keys) {
+      const obj = asObject(store[k]);
+      if (obj) { raw = obj; break; }
+    }
+    const src = raw || {};
+    return {
+      enabled: asBool(src.enabled, DEFAULTS.enabled),
+      hideUpvoted: asBool(src.hideUpvoted, DEFAULTS.hideUpvoted),
+      hideDownvoted: asBool(src.hideDownvoted, DEFAULTS.hideDownvoted),
+      hoverZoom: asBool(src.hoverZoom, DEFAULTS.hoverZoom),
+      maxHours: asHours(src.maxHours),
+      _raw: src,
     };
   }
-
-  function renderStatus(status, tabId) {
-    body.innerHTML = `
-      <div class="stats-row">
-        <div class="stat"><b id="visCount">${status.visible}</b><span>Visible</span></div>
-        <div class="stat"><b id="hidCount">${status.hidden}</b><span>Hidden</span></div>
-        <div class="stat"><b>${status.maxHours}h</b><span>Age filter</span></div>
-      </div>
-      <div class="row">
-        <span>Enabled</span>
-        <input type="checkbox" class="toggle" id="enabledToggle" ${status.enabled ? 'checked' : ''}>
-      </div>
-      <button class="btn primary" id="openSettings">Open Settings Panel</button>
-      <button class="btn" id="openHelp">Show Keyboard Shortcuts</button>
-    `;
-    document.getElementById('enabledToggle').onchange = async (e) => {
-      try {
-        const resp = await chrome.tabs.sendMessage(tabId, { type: 'FOXY_TOGGLE_ENABLED' });
-        e.target.checked = resp.enabled;
-      } catch { e.target.checked = !e.target.checked; }
-    };
-    document.getElementById('openSettings').onclick = async () => {
-      try { await chrome.tabs.sendMessage(tabId, { type: 'FOXY_OPEN_SETTINGS' }); } catch {}
-      window.close();
-    };
-    document.getElementById('openHelp').onclick = async () => {
-      try { await chrome.tabs.sendMessage(tabId, { type: 'FOXY_OPEN_HELP' }); } catch {}
-      window.close();
-    };
+  function writeKeys(siteKey) {
+    if (siteKey) return ['pe_config_' + siteKey];
+    return ['pe_config_gaw', 'pe_config_pdw'];
   }
 
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !tab.url || !SITE_RE.test(tab.url) || tab.url.includes('/u/')) {
-    renderNotOnSite();
-    return;
+  function paintConfig(cfg) {
+    document.getElementById('enabledToggle').checked = !!cfg.enabled;
+    document.getElementById('hideUpToggle').checked = !!cfg.hideUpvoted;
+    document.getElementById('hideDownToggle').checked = !!cfg.hideDownvoted;
+    document.getElementById('hoverToggle').checked = !!cfg.hoverZoom;
+    document.getElementById('hrsCount').textContent = cfg.maxHours + 'h';
+    document.querySelectorAll('.hr-btn').forEach((b) => {
+      b.classList.toggle('active', Number(b.dataset.h) === Number(cfg.maxHours));
+    });
   }
 
+  let store = {};
   try {
-    const status = await chrome.tabs.sendMessage(tab.id, { type: 'FOXY_GET_STATUS' });
-    if (!status) throw new Error('no response');
-    renderStatus(status, tab.id);
-  } catch {
-    body.innerHTML = `<div class="empty">GAW Awesomizer is loading on this tab — reload the page and reopen this popup if this persists.</div>`;
+    const snap = await chrome.storage.local.get(null);
+    if (snap && typeof snap === 'object' && !Array.isArray(snap)) store = snap;
+  } catch {}
+
+  let tab = null;
+  try {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    tab = tabs && tabs[0] ? tabs[0] : null;
+  } catch {}
+
+  const siteKey = siteKeyFromUrl(tab && tab.url);
+  const liveTab = !!(tab && tab.id != null && siteKey);
+  let cfg = readConfig(store, siteKey);
+  paintConfig(cfg);
+
+  const chip = document.getElementById('siteChip');
+  chip.textContent = liveTab ? (siteKey === 'pdw' ? 'Live on PDW' : 'Live on GAW') : 'Active on GAW / PDW';
+
+  async function persist(patch) {
+    cfg = { ...cfg, ...patch };
+    paintConfig(cfg);
+    const payload = {};
+    for (const key of writeKeys(siteKey)) {
+      const prev = asObject(store[key]) || asObject(cfg._raw) || {};
+      payload[key] = { ...prev, ...patch, safeMode: false };
+      store[key] = payload[key];
+    }
+    cfg._raw = payload[writeKeys(siteKey)[0]] || cfg._raw;
+    try { await chrome.storage.local.set(payload); } catch {}
+    if (liveTab) {
+      try { await chrome.tabs.sendMessage(tab.id, { type: 'FOXY_SET_CONFIG', config: patch }); } catch {}
+    }
+  }
+
+  document.getElementById('enabledToggle').onchange = (e) => persist({ enabled: !!e.target.checked });
+  document.getElementById('hideUpToggle').onchange = (e) => persist({ hideUpvoted: !!e.target.checked });
+  document.getElementById('hideDownToggle').onchange = (e) => persist({ hideDownvoted: !!e.target.checked });
+  document.getElementById('hoverToggle').onchange = (e) => persist({ hoverZoom: !!e.target.checked });
+  document.querySelectorAll('.hr-btn').forEach((b) => {
+    b.onclick = () => persist({ maxHours: Number(b.dataset.h) });
+  });
+  document.getElementById('openSettings').onclick = async () => {
+    if (liveTab) {
+      try { await chrome.tabs.sendMessage(tab.id, { type: 'FOXY_OPEN_SETTINGS' }); } catch {}
+      window.close();
+    }
+  };
+  document.getElementById('openHelp').onclick = async () => {
+    if (liveTab) {
+      try { await chrome.tabs.sendMessage(tab.id, { type: 'FOXY_OPEN_HELP' }); } catch {}
+      window.close();
+    }
+  };
+
+  if (liveTab) {
+    try {
+      const status = await chrome.tabs.sendMessage(tab.id, { type: 'FOXY_GET_STATUS' });
+      if (status) {
+        if (status.visible != null) document.getElementById('visCount').textContent = String(status.visible);
+        if (status.hidden != null) document.getElementById('hidCount').textContent = String(status.hidden);
+        if (status.maxHours != null) {
+          cfg.maxHours = asHours(status.maxHours);
+          paintConfig(cfg);
+        }
+        if (typeof status.enabled === 'boolean') {
+          cfg.enabled = status.enabled;
+          paintConfig(cfg);
+        }
+      }
+    } catch {}
   }
 })();
