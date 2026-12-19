@@ -12,21 +12,23 @@ import { JSDOM } from 'jsdom';
 
 const CONTENT = readFileSync(new URL('../extension/content.js', import.meta.url), 'utf8');
 
-function makeChrome(storageSeed = {}) {
+function makeChrome(storageSeed = {}, opts = {}) {
   const store = { ...storageSeed };
   const listeners = [];
+  const runtime = {
+    id: 'test-extension-id',
+    lastError: null,
+    getManifest: () => ({ version: '1.1.9' }),
+    sendMessage: (msg, cb) => {
+      if (typeof cb === 'function') cb({ ok: false, error: 'network', status: 0 });
+    },
+    onMessage: { addListener: (fn) => listeners.push(fn) },
+  };
   return {
     store,
+    runtime,
     chrome: {
-      runtime: {
-        id: 'test-extension-id',
-        lastError: null,
-        getManifest: () => ({ version: '1.1.9' }),
-        sendMessage: (msg, cb) => {
-          if (typeof cb === 'function') cb({ ok: false, error: 'network', status: 0 });
-        },
-        onMessage: { addListener: (fn) => listeners.push(fn) },
-      },
+      runtime,
       storage: {
         local: {
           get: async (keys) => {
@@ -40,6 +42,12 @@ function makeChrome(storageSeed = {}) {
             return { ...store };
           },
           set: (obj, cb) => {
+            if (opts.failWrites) {
+              runtime.lastError = { message: 'QUOTA_BYTES exceeded' };
+              if (typeof cb === 'function') cb();
+              runtime.lastError = null;
+              return;
+            }
             Object.assign(store, obj);
             if (typeof cb === 'function') cb();
           },
@@ -91,7 +99,7 @@ function feedHtml(n, ageHours = 1) {
   return `<!DOCTYPE html><html><head></head><body><main>${posts}</main></body></html>`;
 }
 
-async function boot({ url = 'https://greatawakening.win/', html, storage = {}, claim = null } = {}) {
+async function boot({ url = 'https://greatawakening.win/', html, storage = {}, claim = null, failWrites = false, fetchImpl = null, preloadTimeoutMs = null } = {}) {
   const dom = new JSDOM(html || feedHtml(40, 1), {
     url,
     pretendToBeVisual: true,
@@ -99,7 +107,14 @@ async function boot({ url = 'https://greatawakening.win/', html, storage = {}, c
   });
   const { window } = dom;
   stubNetwork(window);
-  const bag = makeChrome(storage);
+  const fetches = [];
+  window.fetch = async (u, opts) => {
+    fetches.push(String(u));
+    if (typeof fetchImpl === 'function') return fetchImpl(u, opts);
+    throw new Error('offline test: fetch blocked');
+  };
+  if (preloadTimeoutMs) window.__PE_PRELOAD_TIMEOUT_MS = preloadTimeoutMs;
+  const bag = makeChrome(storage, { failWrites });
   window.chrome = bag.chrome;
   if (claim) window.document.documentElement.setAttribute('data-pe-engine', claim);
   window.eval(CONTENT);
@@ -112,7 +127,7 @@ async function boot({ url = 'https://greatawakening.win/', html, storage = {}, c
   }
   // init() waits up to ~5s for posts; give the first scan a beat after hydrate.
   await new Promise(r => setTimeout(r, 250));
-  return { dom, window, store: bag.store };
+  return { dom, window, store: bag.store, runtime: bag.runtime, fetches };
 }
 
 function shutdown(ctx) {
@@ -241,7 +256,7 @@ test('boot: feed page hides posts older than the default 8h filter', async () =>
   } finally { shutdown(ctx); }
 });
 
-test('boot: native upvote click keeps the post visible during the 2-minute grace', async () => {
+test('boot: untrusted native click does not grant upvote grace', async () => {
   const ctx = await boot({
     url: 'https://greatawakening.win/',
     html: feedHtml(40, 1),
@@ -251,14 +266,171 @@ test('boot: native upvote click keeps the post visible during the 2-minute grace
   try {
     const post = window.document.querySelector('.post');
     const up = post.querySelector('a[data-direction="up"]');
-    // Real click order: the handler sees the pre-toggle button, THEN the site
-    // paints .active. Adding .active first would look like an unvote.
-    up.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    up.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
     up.classList.add('active');
-    await new Promise(r => setTimeout(r, 50));
+    await new Promise(r => setTimeout(r, 800));
     window.document.querySelector('main').appendChild(window.document.createElement('div'));
     await new Promise(r => setTimeout(r, 300));
-    assert.equal(post.classList.contains('pe-hidden'), false, 'grace must keep a just-upvoted post on screen');
+    assert.equal(post.classList.contains('pe-hidden'), true, 'untrusted click must not mint a fresh grace timestamp');
+  } finally { shutdown(ctx); }
+});
+
+test('boot: MJ-1 reload takes over a stale claim and restores one status bar', async () => {
+  const ctx = await boot();
+  const { window, runtime } = ctx;
+  try {
+    assert.equal(window.document.querySelectorAll('#pe-status-bar').length, 1);
+    runtime.id = undefined;
+    window.__PE_INIT = false;
+    window.eval(CONTENT);
+    const start = Date.now();
+    while (Date.now() - start < 8000) {
+      if (window.document.getElementById('pe-status-bar')) break;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    await new Promise(r => setTimeout(r, 250));
+    assert.equal(window.document.querySelectorAll('#pe-status-bar').length, 1);
+    assert.equal(window.document.documentElement.getAttribute('data-pe-engine'), 'awesomizer');
+  } finally { shutdown(ctx); }
+});
+
+test('boot: MJ-2 SPA leave /u/ stops profile API fetches and removes counter', async () => {
+  const ctx = await boot({
+    url: 'https://greatawakening.win/u/alice/',
+    html: feedHtml(40, 1),
+  });
+  const { window, fetches } = ctx;
+  try {
+    await new Promise(r => setTimeout(r, 700));
+    const before = fetches.filter(u => u.includes('/api/v2/user/posts.json')).length;
+    window.history.pushState({}, '', '/');
+    await new Promise(r => setTimeout(r, 800));
+    const after = fetches.filter(u => u.includes('/api/v2/user/posts.json')).length;
+    assert.equal(after, before, 'leaving /u/ must stop profile API fetches');
+    assert.equal(window.document.getElementById('pe-up-counter'), null);
+    assert.equal(window.document.getElementById('pe-up-style'), null);
+  } finally { shutdown(ctx); }
+});
+
+test('boot: MJ-2 SPA enter /u/ starts profile infinite scroll once', async () => {
+  const ctx = await boot({
+    url: 'https://greatawakening.win/',
+    html: feedHtml(40, 1),
+  });
+  const { window } = ctx;
+  try {
+    assert.equal(window.document.getElementById('pe-up-counter'), null);
+    window.history.pushState({}, '', '/u/alice/');
+    await new Promise(r => setTimeout(r, 700));
+    assert.ok(window.document.getElementById('pe-up-style'), 'entering /u/ must start profile scroll');
+  } finally { shutdown(ctx); }
+});
+
+test('boot: MJ-3 user-pinned hover survives idle pointer rest', async () => {
+  const ctx = await boot();
+  const { window } = ctx;
+  try {
+    const hover = window.__PE_TEST__.HOVER;
+    hover.init();
+    hover.box.classList.add('pe-visible');
+    hover.box.innerHTML = '<div>pinned</div>';
+    window.__PE_TEST__.STATE.hoverPinned = true;
+    hover._userPinned = true;
+    hover._pointerOverBox = true;
+    hover.box.dispatchEvent(new window.MouseEvent('mouseenter', { bubbles: true }));
+    await new Promise(r => setTimeout(r, 7600));
+    assert.equal(hover.box.classList.contains('pe-visible'), true);
+    assert.equal(window.__PE_TEST__.STATE.hoverPinned, true);
+  } finally { shutdown(ctx); }
+});
+
+test('boot: MJ-4 preload timeout is not a permanent negative cache', async () => {
+  const ctx = await boot({ preloadTimeoutMs: 40 });
+  const { window } = ctx;
+  try {
+    const pending = [];
+    window.Image = class {
+      constructor() { this.naturalWidth = 400; this.naturalHeight = 300; }
+      set src(v) { this._src = v; pending.push(this); }
+      get src() { return this._src; }
+    };
+    const first = window.__PE_TEST__.preloadImage('https://media.scored.co/post/x.png');
+    const timed = await first;
+    assert.equal(timed.loaded, false);
+    assert.equal(timed.timedOut, true);
+    assert.equal(window.__PE_TEST__.cachedPreload('https://media.scored.co/post/x.png'), null);
+    pending[0].onload();
+    const late = window.__PE_TEST__.cachedPreload('https://media.scored.co/post/x.png');
+    assert.equal(late.loaded, true);
+  } finally { shutdown(ctx); }
+});
+
+test('boot: MJ-5 modified and middle clicks do not record votes', async () => {
+  const ctx = await boot({
+    storage: { pe_config_gaw: { enabled: true, hideUpvoted: true, maxHours: 0, hideDownvoted: false } },
+  });
+  const { window } = ctx;
+  try {
+    const post = window.document.querySelector('.post');
+    const up = post.querySelector('a[data-direction="up"]');
+    up.dispatchEvent(new window.MouseEvent('click', { bubbles: true, button: 1 }));
+    up.dispatchEvent(new window.MouseEvent('click', { bubbles: true, button: 0, ctrlKey: true }));
+    up.classList.add('active');
+    await new Promise(r => setTimeout(r, 800));
+    window.document.querySelector('main').appendChild(window.document.createElement('div'));
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(post.classList.contains('pe-hidden'), true);
+  } finally { shutdown(ctx); }
+});
+
+test('boot: MN-1 mixed mutation batch still rescans a newly added post', async () => {
+  const ctx = await boot();
+  const { window } = ctx;
+  try {
+    const ui = window.document.createElement('div');
+    ui.id = 'pe-snack';
+    const post = window.document.createElement('div');
+    post.className = 'post';
+    post.setAttribute('data-id', '1999999');
+    post.innerHTML = '<a class="title" href="/p/uuidNEW/slug/">Brand new</a><time datetime="' + new Date().toISOString() + '">1 hour</time>';
+    const main = window.document.querySelector('main');
+    main.appendChild(ui);
+    main.appendChild(post);
+    await new Promise(r => setTimeout(r, 400));
+    assert.equal(post.dataset.peTweaked, '1');
+  } finally { shutdown(ctx); }
+});
+
+test('boot: MN-3 storage write failure shows Settings not saved', async () => {
+  const ctx = await boot({ failWrites: true });
+  const { window } = ctx;
+  try {
+    window.__PE_TEST__.noticeSaveFailed();
+    await new Promise(r => setTimeout(r, 30));
+    const snack = window.document.getElementById('pe-snack');
+    assert.ok(snack);
+    assert.match(snack.textContent, /Settings not saved/);
+  } finally { shutdown(ctx); }
+});
+
+test('boot: MN-4 malformed import JSON shows failure and does not throw', async () => {
+  const ctx = await boot();
+  const { window } = ctx;
+  try {
+    const before = window.__PE_TEST__.CONFIG.maxHours;
+    const inputClick = window.HTMLInputElement.prototype.click;
+    window.HTMLInputElement.prototype.click = function() {
+      const file = new window.File(['{nope'], 'bad.json', { type: 'application/json' });
+      Object.defineProperty(this, 'files', { value: [file] });
+      this.onchange({ target: this });
+    };
+    window.__PE_TEST__.importConfig();
+    await new Promise(r => setTimeout(r, 80));
+    window.HTMLInputElement.prototype.click = inputClick;
+    const snack = window.document.getElementById('pe-snack');
+    assert.ok(snack);
+    assert.match(snack.textContent, /Import failed/);
+    assert.equal(window.__PE_TEST__.CONFIG.maxHours, before);
   } finally { shutdown(ctx); }
 });
 

@@ -12,21 +12,107 @@
     if (window.__PE_INIT) return;
     window.__PE_INIT = true;
 
-    // Duplicate-engine stand-down at LOAD time. window.__PE_INIT cannot cross
-    // isolated worlds, but the DOM claim can. A second copy of THIS engine
-    // used to sail through init() because the claim value matched, doubling
-    // every observer, interval, and document listener. Claim immediately so a
-    // racing second inject sees it even before chrome.storage resolves.
+    // Shared path normalizer — filter gating, /u/ lifecycle, and post-page
+    // checks all go through this so %75/%2F, case, query, hash, and trailing
+    // slashes cannot reopen a gated surface.
+    function normalizePath(pathname) {
+        let p = String(pathname == null ? '' : pathname);
+        const q = p.indexOf('?'); if (q >= 0) p = p.slice(0, q);
+        const h = p.indexOf('#'); if (h >= 0) p = p.slice(0, h);
+        try { p = decodeURIComponent(p); } catch (e) {}
+        p = p.toLowerCase();
+        if (!p) p = '/';
+        if (p.charAt(0) !== '/') p = '/' + p;
+        if (p.length > 1) p = p.replace(/\/+$/, '');
+        return p;
+    }
+    function isUserProfilePath(pathname) {
+        const p = normalizePath(pathname);
+        return p === '/u' || p.indexOf('/u/') === 0;
+    }
+    function userProfileName(pathname) {
+        const p = normalizePath(pathname);
+        if (p.indexOf('/u/') !== 0) return '';
+        return p.slice(3).split('/')[0] || '';
+    }
+    function isLivePostPage(pathname) {
+        const p = normalizePath(pathname == null && typeof location !== 'undefined' ? location.pathname : pathname);
+        return /(^|\/)p\/[^\/]+/.test(p);
+    }
+    function isFilterExemptPath(pathname) {
+        const p = normalizePath(pathname);
+        if (p === '/search' || p.indexOf('/search/') === 0) return true;
+        if (p === '/u' || p.indexOf('/u/') === 0) return true;
+        if (/(^|\/)p\/[^\/]+/.test(p)) return true;
+        return false;
+    }
+
+    // Duplicate-engine stand-down. After an extension reload the previous
+    // copy is dead but its DOM claim remains, so standing down on ANY claim
+    // left the tab with zero UI. Ping synchronously for a LIVE owner; stand
+    // down only if one answers. Otherwise take over the stale claim.
     const ENGINE_CLAIM = 'awesomizer';
-    try {
-        const claimed = document.documentElement.getAttribute('data-pe-engine');
-        if (claimed) {
-            console.log(`[PE] ${VERSION} standing down at load — engine "${claimed}" already claimed this page`);
-            return;
+    const ENGINE_OWNER_ID = 'pe-' + Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
+    const PE_PING = 'pe-engine-ping';
+    const PE_PONG = 'pe-engine-pong';
+    function extensionContextAlive() {
+        try { return !!(chrome.runtime && chrome.runtime.id); } catch { return false; }
+    }
+    function pingLiveOwner() {
+        let alive = false;
+        const onPong = (e) => {
+            if (e && e.detail && e.detail.alive && e.detail.owner && e.detail.owner !== ENGINE_OWNER_ID) alive = true;
+        };
+        try {
+            document.addEventListener(PE_PONG, onPong);
+            document.dispatchEvent(new CustomEvent(PE_PING, { detail: { from: ENGINE_OWNER_ID } }));
+        } catch {}
+        try { document.removeEventListener(PE_PONG, onPong); } catch {}
+        return alive;
+    }
+    function cleanupLeftoverPeUi() {
+        const ids = ['pe-hover-box', 'pe-status-bar', 'pe-styles', 'pe-snack', 'pe-up-counter', 'pe-up-style', 'pe-help-overlay', 'pe-help-backdrop', 'pe-settings-panel', 'pe-settings-backdrop'];
+        for (const id of ids) { try { const el = document.getElementById(id); if (el) el.remove(); } catch {} }
+    }
+    let _pingBound = false;
+    function bindOwnerPing() {
+        if (_pingBound) return;
+        _pingBound = true;
+        document.addEventListener(PE_PING, (e) => {
+            if (!e || !e.detail || e.detail.from === ENGINE_OWNER_ID) return;
+            if (!extensionContextAlive()) return;
+            try {
+                document.dispatchEvent(new CustomEvent(PE_PONG, { detail: { alive: true, owner: ENGINE_OWNER_ID } }));
+            } catch {}
+        });
+    }
+    function claimEngineOrStandDown() {
+        try {
+            const claimed = document.documentElement.getAttribute('data-pe-engine');
+            const owner = document.documentElement.getAttribute('data-pe-owner');
+            if (claimed && claimed !== ENGINE_CLAIM) {
+                console.log(`[PE] ${VERSION} standing down at load — engine "${claimed}" already claimed this page`);
+                return false;
+            }
+            if (owner === ENGINE_OWNER_ID) {
+                bindOwnerPing();
+                return true;
+            }
+            if (claimed === ENGINE_CLAIM && pingLiveOwner()) {
+                console.log(`[PE] ${VERSION} standing down at load — live owner answered ping`);
+                return false;
+            }
+            if (claimed) cleanupLeftoverPeUi();
+            document.documentElement.setAttribute('data-pe-engine', ENGINE_CLAIM);
+            document.documentElement.setAttribute('data-pe-owner', ENGINE_OWNER_ID);
+            window.__PE_ENGINE_OWNER = ENGINE_OWNER_ID;
+            bindOwnerPing();
+            return true;
+        } catch {
+            return true;
         }
-        document.documentElement.setAttribute('data-pe-engine', ENGINE_CLAIM);
-        window.__PE_ENGINE_OWNER = ENGINE_CLAIM;
-    } catch {}
+    }
+    if (!claimEngineOrStandDown()) return;
 
     // =========================================================================
     // MV3 SHIM LAYER — replaces Tampermonkey's GM_* API surface.
@@ -50,15 +136,25 @@
         if (!STORAGE || typeof STORAGE !== 'object') return def;
         return STORAGE[key] !== undefined ? STORAGE[key] : def;
     }
+    let _saveFailNoticeAt = 0;
+    function noticeSaveFailed() {
+        const now = Date.now();
+        if (now - _saveFailNoticeAt < 30000) return;
+        _saveFailNoticeAt = now;
+        try { showSnack('Settings not saved', 'warn', 4000); } catch {}
+        try { console.log('[PE] Settings not saved'); } catch {}
+    }
     function GM_setValue(key, value) {
         if (!STORAGE || typeof STORAGE !== 'object') STORAGE = {};
         STORAGE[key] = value;
         try {
             chrome.storage.local.set({ [key]: value }, () => {
-                try { void chrome.runtime.lastError; } catch {}
+                try {
+                    if (chrome.runtime && chrome.runtime.lastError) noticeSaveFailed();
+                } catch { noticeSaveFailed(); }
             });
         } catch (e) {
-            console.log('[PE] storage write failed:', e && e.message);
+            noticeSaveFailed();
         }
     }
 
@@ -107,11 +203,22 @@
     // original: it only uses same-origin fetch(), which content scripts can
     // do directly without the background relay.
     // =========================================================================
+    let _userScrollCtl = null;
+    function syncUserPageInfiniteScroll() {
+        const onUser = isUserProfilePath(window.location.pathname);
+        const user = onUser ? userProfileName(window.location.pathname) : '';
+        if (onUser && user) {
+            if (_userScrollCtl && _userScrollCtl.username === user) return;
+            if (_userScrollCtl) { try { _userScrollCtl.teardown(); } catch {} _userScrollCtl = null; }
+            try { _userScrollCtl = injectUserPageInfiniteScroll(); } catch (e) { console.log('[PE] infinite scroll failed:', e && e.message); }
+            return;
+        }
+        if (_userScrollCtl) { try { _userScrollCtl.teardown(); } catch {} _userScrollCtl = null; }
+    }
     function injectUserPageInfiniteScroll() {
         console.log('[PE] User page infinite scroll: starting');
-        const pathMatch = window.location.pathname.match(/^\/u\/([^\/]+)/i);
-        if (!pathMatch) return;
-        const username = pathMatch[1];
+        const username = userProfileName(window.location.pathname);
+        if (!username) return null;
         const host = window.location.hostname;
         const base = `https://${host}`;
 
@@ -123,8 +230,14 @@
         let pageNum = 1;
         let startTries = 0;
         let scrollBound = false;
+        let tornDown = false;
+        let fetchMore = null;
+        const timers = [];
+        const later = (fn, ms) => { const id = setTimeout(fn, ms); timers.push(id); return id; };
+        const onThisProfile = () => !tornDown && isUserProfilePath(window.location.pathname) && userProfileName(window.location.pathname) === username;
 
         const style = document.createElement('style');
+        style.id = 'pe-up-style';
         style.textContent = `
             .pe-up-loader { text-align:center;padding:20px;color:#4A9EFF;font:13px -apple-system,system-ui,sans-serif; }
             .pe-up-spinner { width:20px;height:20px;border:2px solid #2a2a2a;border-top-color:#4A9EFF;border-radius:50%;animation:pe-up-spin .8s linear infinite;display:inline-block;margin-right:8px;vertical-align:middle; }
@@ -173,6 +286,7 @@
         }
 
         function updateCounter() {
+            if (!onThisProfile()) return;
             let counter = document.getElementById('pe-up-counter');
             if (!counter) {
                 counter = document.createElement('div');
@@ -184,7 +298,7 @@
         }
 
         async function loadNextPage() {
-            if (loading || allDone || !nextUrl) return;
+            if (!onThisProfile() || loading || allDone || !nextUrl) return;
             loading = true;
 
             const loader = document.createElement('div');
@@ -232,8 +346,8 @@
                         if (postsContainer) postsContainer.appendChild(end);
                         updateCounter();
                     } else {
-                        setTimeout(() => {
-                            if (!allDone && document.documentElement.scrollHeight <= window.innerHeight + 400) loadNextPage();
+                        later(() => {
+                            if (onThisProfile() && !allDone && document.documentElement.scrollHeight <= window.innerHeight + 400) loadNextPage();
                         }, 200);
                     }
                 }
@@ -246,6 +360,7 @@
         }
 
         function start() {
+            if (!onThisProfile()) return;
             postsContainer = findPostsContainer();
             if (!postsContainer) {
                 startTries++;
@@ -254,7 +369,7 @@
                     return;
                 }
                 console.warn('[PE] User page: no posts container found, retrying...');
-                setTimeout(start, 500);
+                later(start, 500);
                 return;
             }
 
@@ -268,20 +383,16 @@
                 return;
             }
 
+            fetchMore = loadNextPage;
             updateCounter();
 
             if (!scrollBound) {
                 scrollBound = true;
-                window.addEventListener('scroll', () => {
-                    if (allDone || loading) return;
-                    const scrollBottom = window.innerHeight + window.scrollY;
-                    const docHeight = document.documentElement.scrollHeight;
-                    if (scrollBottom >= docHeight - 800) loadNextPage();
-                }, { passive: true });
+                window.addEventListener('scroll', onScrollAny);
             }
 
-            setTimeout(() => {
-                if (!allDone && document.documentElement.scrollHeight <= window.innerHeight + 400) loadNextPage();
+            later(() => {
+                if (onThisProfile() && !allDone && document.documentElement.scrollHeight <= window.innerHeight + 400) loadNextPage();
             }, 500);
         }
 
@@ -291,7 +402,7 @@
             let apiLoading = false;
 
             async function fetchApiPage() {
-                if (apiLoading || allDone) return;
+                if (!onThisProfile() || apiLoading || allDone) return;
                 apiLoading = true;
 
                 const loader = document.createElement('div');
@@ -339,8 +450,8 @@
                         updateCounter();
                         console.log(`[PE] User page API: page ${apiPage} (${data.posts.length} posts, ${totalLoaded} total)`);
 
-                        setTimeout(() => {
-                            if (!allDone && document.documentElement.scrollHeight <= window.innerHeight + 400) fetchApiPage();
+                        later(() => {
+                            if (onThisProfile() && !allDone && document.documentElement.scrollHeight <= window.innerHeight + 400) fetchApiPage();
                         }, 200);
                     }
                 } catch (e) {
@@ -351,25 +462,45 @@
                 apiLoading = false;
             }
 
+            fetchMore = fetchApiPage;
             updateCounter();
 
             if (!scrollBound) {
                 scrollBound = true;
-                window.addEventListener('scroll', () => {
-                    if (allDone || apiLoading) return;
-                    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 800) fetchApiPage();
-                }, { passive: true });
+                window.addEventListener('scroll', onScrollAny);
             }
 
-            setTimeout(() => {
-                if (!allDone && document.documentElement.scrollHeight <= window.innerHeight + 400) fetchApiPage();
+            later(() => {
+                if (onThisProfile() && !allDone && document.documentElement.scrollHeight <= window.innerHeight + 400) fetchApiPage();
             }, 500);
+        }
+
+        function onScrollAny() {
+            if (!onThisProfile() || allDone || loading) return;
+            if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 800) {
+                if (fetchMore) fetchMore();
+            }
         }
 
         function escHtml(s) { const d = document.createElement('div'); d.textContent = s || ''; return d.innerHTML; }
 
-        if (document.readyState === 'complete') setTimeout(start, 100);
-        else window.addEventListener('load', () => setTimeout(start, 300));
+        if (document.readyState === 'complete') later(start, 100);
+        else window.addEventListener('load', onWinLoad);
+        function onWinLoad() { later(start, 300); }
+
+        function teardown() {
+            tornDown = true;
+            allDone = true;
+            for (const id of timers) { try { clearTimeout(id); } catch {} }
+            timers.length = 0;
+            try { window.removeEventListener('scroll', onScrollAny); } catch {}
+            try { window.removeEventListener('load', onWinLoad); } catch {}
+            try { style.remove(); } catch {}
+            try { const c = document.getElementById('pe-up-counter'); if (c) c.remove(); } catch {}
+            try { document.querySelectorAll('.pe-up-loader, .pe-up-end').forEach(el => el.remove()); } catch {}
+        }
+
+        return { username, teardown };
     }
 
     // =========================================================================
@@ -378,11 +509,10 @@
     // Profile pages still get infinite scroll, but the rest of the engine now
     // continues: feed filters are gated live in _filterPost, and SPA navigation
     // off /u/ used to leave the tab with no engine at all (early return).
-    const path = String(window.location.pathname || '').toLowerCase();
-    if (path === '/u' || path.startsWith('/u/')) {
+    if (isUserProfilePath(window.location.pathname)) {
         console.log('[PE] User profile page — infinite scroll mode');
-        try { injectUserPageInfiniteScroll(); } catch (e) { console.log('[PE] infinite scroll failed:', e && e.message); }
     }
+    syncUserPageInfiniteScroll();
 
     // Console error capture
     const consoleErrors = [];
@@ -581,21 +711,30 @@
     const NATIVE_UP_CLICKS = new Set();
     let _lastVoteKey = '', _lastVoteAt = 0;
 
-    // Live path gating. scored.co is an SPA, so this is evaluated on every
-    // filter pass. Query strings, hashes, trailing slashes, and mixed case
-    // must not re-arm feed filters on /search, /u/, or /p/ surfaces.
-    function isFilterExemptPath(pathname) {
-        let p = String(pathname == null ? '' : pathname);
-        const q = p.indexOf('?'); if (q >= 0) p = p.slice(0, q);
-        const h = p.indexOf('#'); if (h >= 0) p = p.slice(0, h);
-        try { p = decodeURIComponent(p); } catch (e) {}
-        p = p.toLowerCase();
-        if (!p) p = '/';
-        if (p.charAt(0) !== '/') p = '/' + p;
-        if (p === '/search' || p.indexOf('/search/') === 0) return true;
-        if (p === '/u' || p.indexOf('/u/') === 0) return true;
-        if (/(^|\/)p\/[^\/]+/.test(p)) return true;
+    function isPeUiNode(n) {
+        if (!n) return true;
+        if (n.nodeType && n.nodeType !== 1) return true;
+        const id = n.id ? String(n.id) : '';
+        if (id.indexOf('pe-') === 0) return true;
+        try {
+            if (n.closest && n.closest('#pe-hover-box,#pe-status-bar,#pe-snack,#pe-settings-panel,#pe-settings-backdrop,#pe-help-overlay,#pe-help-backdrop,#pe-up-counter')) return true;
+        } catch {}
         return false;
+    }
+    function mutationBatchIsOnlyExtensionUi(muts) {
+        let saw = false;
+        for (const m of muts || []) {
+            if (!m) continue;
+            const lists = [m.addedNodes, m.removedNodes];
+            for (const list of lists) {
+                if (!list || !list.length) continue;
+                for (let i = 0; i < list.length; i++) {
+                    saw = true;
+                    if (!isPeUiNode(list[i])) return false;
+                }
+            }
+        }
+        return saw;
     }
     function upvoteStillInGrace(ts, now, graceMs) {
         const t = Number(ts);
@@ -616,6 +755,20 @@
         if (cls.includes('up') && !cls.includes('down')) return 'up';
         if (cls.includes('down') && !cls.includes('up')) return 'down';
         return null;
+    }
+    function shouldAcceptVoteClick(e) {
+        if (!e) return false;
+        if (e.isTrusted !== true) return false;
+        if (e.button != null && e.button !== 0) return false;
+        if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return false;
+        return true;
+    }
+    function voteControlIsActive(postEl, dir) {
+        if (!postEl) return false;
+        const btn = findVoteButton(postEl, dir);
+        if (btn && btn.classList && btn.classList.contains('active')) return true;
+        const vc = postEl.querySelector && postEl.querySelector('.vote[data-vote]');
+        return !!(vc && vc.getAttribute('data-vote') === dir);
     }
 
     const STATE = {
@@ -973,12 +1126,35 @@
     // media.scored.co rewrite 404s (no hi-res variant was ever generated for
     // that upload, a real observed failure mode), retry the original raw src
     // before giving up. HOVER.show() below reads back the actually-working URL.
+    const PRELOAD_NEG_TTL_MS = 15000;
+    function cachedPreload(url) {
+        const cached = STATE.prefetchedImages.get(url);
+        if (!cached) return null;
+        if (cached.loaded) return cached;
+        if (cached.timedOut) return null; // timeout is not a permanent miss
+        if (cached.ts && (Date.now() - cached.ts) >= PRELOAD_NEG_TTL_MS) {
+            STATE.prefetchedImages.delete(url);
+            return null;
+        }
+        return cached;
+    }
     function preloadImage(url, fallbackUrl) {
-        if (STATE.prefetchedImages.has(url)) return Promise.resolve(STATE.prefetchedImages.get(url));
+        const hit = cachedPreload(url);
+        if (hit) return Promise.resolve(hit);
         return new Promise(r => {
             let settled = false;
-            const finish = (d) => { if (settled) return; settled = true; clearTimeout(timer); STATE.prefetchedImages.set(url, d); if (d && d.loaded) lruTrim(STATE.prefetchedImages, CACHE_LIMITS.images); r(d); };
-            const timer = setTimeout(() => finish({ loaded: false }), NET.OG_TIMEOUT);
+            const remember = (d) => {
+                STATE.prefetchedImages.set(url, d);
+                if (d && d.loaded) lruTrim(STATE.prefetchedImages, CACHE_LIMITS.images);
+            };
+            const finish = (d) => {
+                if (d && d.loaded) remember(d); // late success always overwrites
+                else if (d && !d.timedOut) remember({ ...d, ts: Date.now() });
+                if (settled) return;
+                settled = true; clearTimeout(timer); r(d);
+            };
+            const preloadWait = (typeof window !== 'undefined' && Number(window.__PE_PRELOAD_TIMEOUT_MS) > 0) ? Number(window.__PE_PRELOAD_TIMEOUT_MS) : NET.OG_TIMEOUT;
+            const timer = setTimeout(() => finish({ loaded: false, timedOut: true }), preloadWait);
             const img = new Image();
             img.onload = () => finish({ loaded: true, w: img.naturalWidth, h: img.naturalHeight, src: url });
             img.onerror = () => {
@@ -1014,7 +1190,7 @@
             document.addEventListener('mouseover', this._hOver = e => this._onOver(e));
             // v1.1.7: global pointer position — powers the pin-abandon rule
             // (Commander directive: a zoom box MUST die when the mouse moves away).
-            document.addEventListener('mousemove', this._hMove = e => { STATE._mx = e.clientX; STATE._my = e.clientY; STATE._mAt = Date.now(); }, { passive: true });
+            document.addEventListener('mousemove', this._hMove = e => { STATE._mx = e.clientX; STATE._my = e.clientY; STATE._mAt = Date.now(); this._pointerLeftWindow = false; }, { passive: true });
             document.addEventListener('mouseout', this._hOut = e => {
                 if (STATE.hoverPinned) return;
                 const rt = e.relatedTarget;
@@ -1025,6 +1201,12 @@
                     if (this._pointerOverBox) return;
                     this.hide();
                 }, 1500);
+            });
+            // Pointer left the window: relatedTarget is null. Idle mousemove
+            // silence is NOT "gone" — a resting pointer on a pinned box must
+            // never dismiss it.
+            document.addEventListener('mouseleave', this._hLeave = e => {
+                if (e && e.relatedTarget == null) this._pointerLeftWindow = true;
             });
         },
         init() {
@@ -1094,42 +1276,34 @@
                     // pointer is in or near it (>150px away, continuously, for
                     // >3.5s = abandoned → unpin + dismiss). Covers tweet
                     // auto-pin, accidental clicks and SPACE.
+                    const boxHovered = !!(this.box && this.box.matches && this.box.matches(':hover'));
+                    if (this._userPinned || STATE.hoverPinned) {
+                        if (this._pointerOverBox || boxHovered) { this._pinAbandonSince = null; return; }
+                    }
                     if (STATE.hoverPinned && this.box) {
                         const mx = STATE._mx, my = STATE._my;
-                        const mAt = STATE._mAt || 0;
-                        const stale = !mAt || (Date.now() - mAt) > 3500;
-                        // NOTE: _pointerOverBox deliberately NOT consulted — it can latch
-                        // stale; the 150px distance already covers on/near-box.
-                        // Stale/missing coords (pointer left the window) count as gone.
-                        if (typeof mx === 'number' && !stale) {
+                        let far = !!this._pointerLeftWindow;
+                        if (!far && typeof mx === 'number') {
                             const r = this.box.getBoundingClientRect();
                             const dx = Math.max(r.left - mx, 0, mx - r.right);
                             const dy = Math.max(r.top - my, 0, my - r.bottom);
-                            if (Math.hypot(dx, dy) > 150) {
-                                if (!this._pinAbandonSince) this._pinAbandonSince = Date.now();
-                                else if (Date.now() - this._pinAbandonSince > 3500) {
-                                    if (CONFIG.debugMode) console.log('[PE] pin-abandon: dismissing pinned box');
-                                    STATE.hoverPinned = false; this._userPinned = false;
-                                    this.box.classList.remove('pe-pinned');
-                                    this._pinAbandonSince = null;
-                                    this.hide(true);
-                                    return;
-                                }
-                            } else this._pinAbandonSince = null;
-                        } else if (stale) {
+                            far = Math.hypot(dx, dy) > 150;
+                        }
+                        if (far) {
                             if (!this._pinAbandonSince) this._pinAbandonSince = Date.now();
                             else if (Date.now() - this._pinAbandonSince > 3500) {
-                                if (CONFIG.debugMode) console.log('[PE] pin-abandon: stale pointer, dismissing pinned box');
+                                if (this._pointerOverBox || boxHovered) { this._pinAbandonSince = null; return; }
+                                if (CONFIG.debugMode) console.log('[PE] pin-abandon: dismissing pinned box');
                                 STATE.hoverPinned = false; this._userPinned = false;
                                 this.box.classList.remove('pe-pinned');
                                 this._pinAbandonSince = null;
                                 this.hide(true);
                                 return;
                             }
-                        }
+                        } else this._pinAbandonSince = null;
                     }
                     if (STATE.hoverPinned) return;
-                    if (this._pointerOverBox) return;
+                    if (this._pointerOverBox || boxHovered) return;
                     if (STATE.currentVideo && !STATE.currentVideo.isConnected) STATE.currentVideo = null; // dead video ref was freeze-locking hide
                     if (STATE.currentVideo && !STATE.currentVideo.paused) return;   // genuinely watching: keep
                     if (this._loadingKey && this._pointerStillEngaged()) return;
@@ -1357,7 +1531,7 @@
             box.innerHTML = ''; box.classList.remove('pe-visible', 'pe-hiding', 'pe-pinned');
             const actionBar = `<div class="pe-hover-actions"><button class="pe-hover-action pe-hvote-up" data-action="voteup">▲</button><button class="pe-hover-action pe-hvote-dn" data-action="votedown">▼</button><span class="pe-hover-sep"></span><button class="pe-hover-action" data-action="read">•</button><button class="pe-hover-action" data-action="copy">📋</button><button class="pe-hover-action" data-action="open">↗</button></div>`;
             if (target.type === TT.IMG) {
-                const c = STATE.prefetchedImages.get(target.url);
+                const c = cachedPreload(target.url);
                 if (c?.loaded) {
                     if (c.w < 200) return;
                     const mw = Math.min(c.w, window.innerWidth-HOVER_MARGIN*2-20);
@@ -1642,36 +1816,52 @@
     // on a later DOM scan that cannot tell hydration from a fresh upvote.
     document.addEventListener('click', e => {
         try {
-            if (!e || !e.target) return;
+            if (!shouldAcceptVoteClick(e) || !e.target) return;
             const dir = voteButtonDirection(e.target);
             if (!dir) return;
             const postEl = e.target.closest && e.target.closest('.post');
             if (!postEl) return;
             const uuid = getPostUUID(postEl);
             if (!uuid) return;
-            const btn = e.target.closest('a[data-direction], button[data-direction], .vote a, .vote button, button.up, button.down, a.up, a.down, [class*="vote"]');
-            const wasActive = !!(btn && btn.classList && btn.classList.contains('active'));
-            if (dir === 'up') {
-                if (wasActive) {
-                    NATIVE_UP_CLICKS.delete(uuid);
-                    STATE.upvotedIDs.delete(uuid);
-                    STATE.upvoteTimestamps.delete(uuid);
-                } else {
-                    NATIVE_UP_CLICKS.add(uuid);
-                    STATE.upvotedIDs.add(uuid);
-                    STATE.upvoteTimestamps.set(uuid, Date.now());
-                    STATE.downvotedIDs.delete(uuid);
-                }
-            } else if (wasActive) {
-                STATE.downvotedIDs.delete(uuid);
-            } else {
-                NATIVE_UP_CLICKS.delete(uuid);
-                STATE.downvotedIDs.add(uuid);
-                STATE.upvotedIDs.delete(uuid);
-                STATE.upvoteTimestamps.delete(uuid);
-            }
-            saveState();
-            scheduleFullRescan();
+            const wasActive = voteControlIsActive(postEl, dir);
+            const delays = [0, 40, 120, 300, 700];
+            let i = 0;
+            const settle = () => {
+                try {
+                    const nowActive = voteControlIsActive(postEl, dir);
+                    if (!wasActive && nowActive) {
+                        if (dir === 'up') {
+                            NATIVE_UP_CLICKS.add(uuid);
+                            STATE.upvotedIDs.add(uuid);
+                            STATE.upvoteTimestamps.set(uuid, Date.now());
+                            STATE.downvotedIDs.delete(uuid);
+                        } else {
+                            NATIVE_UP_CLICKS.delete(uuid);
+                            STATE.downvotedIDs.add(uuid);
+                            STATE.upvotedIDs.delete(uuid);
+                            STATE.upvoteTimestamps.delete(uuid);
+                        }
+                        saveState();
+                        scheduleFullRescan();
+                        return;
+                    }
+                    if (wasActive && !nowActive) {
+                        if (dir === 'up') {
+                            NATIVE_UP_CLICKS.delete(uuid);
+                            STATE.upvotedIDs.delete(uuid);
+                            STATE.upvoteTimestamps.delete(uuid);
+                        } else {
+                            STATE.downvotedIDs.delete(uuid);
+                        }
+                        saveState();
+                        scheduleFullRescan();
+                        return;
+                    }
+                    i++;
+                    if (i < delays.length) setTimeout(settle, delays[i]);
+                } catch {}
+            };
+            settle();
         } catch {}
     }, true);
     document.addEventListener('keydown', e => {
@@ -1710,7 +1900,6 @@
     });
 
     // Status bar
-    function isLivePostPage() { return /(^|\/)p\/[^\/]+/i.test(String(window.location.pathname || '')); }
     let _lastStatusBarHtml = '';
     function createStatusBar() { if (isLivePostPage()) return; if (!document.body) return; if (document.getElementById('pe-status-bar')) { updateStatusBar(); return; } const b = document.createElement('div'); b.id = 'pe-status-bar'; _lastStatusBarHtml = ''; document.body.appendChild(b); updateStatusBar(); setTimeout(() => { if (document.getElementById('gam-status-bar')) b.style.bottom = '48px'; }, 2000); }
     function updateStatusBar() { const b = document.getElementById('pe-status-bar'); if (!b) return; const sn = SITE.isGAW ? 'GAW' : 'PDW'; const html = `<span class="pe-pill-brand">${SCRIPT_NAME} ${VERSION} [${sn}]</span><span class="pe-pill-sep"></span><span class="pe-pill-stat"><b>${STATE.visibleCount}</b> vis</span><span class="pe-pill-stat"><b>${STATE.hiddenCount}</b> hid</span><span class="pe-pill-stat pe-session-stat">${STATE.sessionProcessed} proc</span>${CONFIG.safeMode?'<span class="pe-bar-badge">SAFE</span>':''}${CONFIG.keywords.length?'<span class="pe-bar-badge pe-bar-kw">KW:'+CONFIG.keywords.length+'</span>':''}${CONFIG.blocklist.length?'<span class="pe-bar-badge pe-bar-bl">BL:'+CONFIG.blocklist.length+'</span>':''}<span class="pe-pill-sep"></span><button id="pe-btn-post" class="pe-pill-btn pe-btn-post">POST</button><button id="pe-btn-hrs" class="pe-pill-btn">${CONFIG.maxHours}h</button><button id="pe-btn-safe" class="pe-pill-btn${CONFIG.safeMode?' pe-active':''}">S</button><button id="pe-btn-help" class="pe-pill-btn">?</button><button id="pe-btn-set" class="pe-pill-btn">M</button><button id="pe-btn-dbg" class="pe-pill-btn pe-btn-debug">DBG</button>`; if (html === _lastStatusBarHtml && b.innerHTML) return; _lastStatusBarHtml = html; b.innerHTML = html; const postBtn = document.getElementById('pe-btn-post'); if (postBtn) postBtn.onclick = () => location.href = SITE.submitUrl(); const hrsBtn = document.getElementById('pe-btn-hrs'); if (hrsBtn) hrsBtn.onclick = () => { const o = [1,2,4,8,12,24]; CONFIG.maxHours = o[(o.indexOf(CONFIG.maxHours)+1)%o.length]; saveState(); scheduleFullRescan(); showSnack(CONFIG.maxHours+'h', 'info'); }; const safeBtn = document.getElementById('pe-btn-safe'); if (safeBtn) safeBtn.onclick = () => { CONFIG.safeMode = !CONFIG.safeMode; scheduleFullRescan(); }; const helpBtn = document.getElementById('pe-btn-help'); if (helpBtn) helpBtn.onclick = toggleHelpOverlay; const setBtn = document.getElementById('pe-btn-set'); if (setBtn) setBtn.onclick = () => { if (STATE.settingsPanelOpen) closeSettingsPanel(); else openSettingsPanel(); }; const dbgBtn = document.getElementById('pe-btn-dbg'); if (dbgBtn) dbgBtn.onclick = captureDebug; }
@@ -1823,18 +2012,12 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
         // run a second #pe-hover-box alongside this one. The DOM IS shared —
         // claim it; if another engine already claimed, this load stands down.
         try {
-            const CLAIM = 'data-pe-engine';
-            const existing = document.documentElement.getAttribute(CLAIM);
-            if (existing && existing !== ENGINE_CLAIM) {
-                console.log(`[PE] ${VERSION} standing down — engine "${existing}" already claimed this page`);
+            const owner = document.documentElement.getAttribute('data-pe-owner');
+            if (owner && owner !== ENGINE_OWNER_ID) {
+                console.log(`[PE] ${VERSION} standing down — another live owner holds this page`);
                 return;
             }
-            if (existing === ENGINE_CLAIM && window.__PE_ENGINE_OWNER !== ENGINE_CLAIM) {
-                console.log(`[PE] ${VERSION} standing down — another Awesomizer copy already claimed this page`);
-                return;
-            }
-            document.documentElement.setAttribute(CLAIM, ENGINE_CLAIM);
-            window.__PE_ENGINE_OWNER = ENGINE_CLAIM;
+            if (!claimEngineOrStandDown()) return;
         } catch {}
         console.log(`[PE] ${SCRIPT_NAME} ${VERSION} | ${SITE.host} [${SITE.siteKey}] | per-site config`);
         await peDB.init(); if (peDB.db) peDB.cleanup();
@@ -1883,23 +2066,20 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
         const sk = 'pe_scroll_' + window.location.pathname.replace(/[^a-z0-9]/gi, '_').substring(0, 50);
         window.addEventListener('beforeunload', () => GM_setValue(sk, window.scrollY));
         const ss = asFiniteNumber(GM_getValue(sk, 0), 0); if (ss > 0 && !isLivePostPage()) setTimeout(() => window.scrollTo(0, ss), 300);
-        window.addEventListener('popstate', () => { try { scheduleFullRescan(); } catch {} });
+        const onSpaNav = () => { try { syncUserPageInfiniteScroll(); scheduleFullRescan(); } catch {} };
+        window.addEventListener('popstate', onSpaNav);
+        try {
+            const wrapHist = (fn) => function() { const ret = fn.apply(this, arguments); try { onSpaNav(); } catch {} return ret; };
+            history.pushState = wrapHist(history.pushState.bind(history));
+            history.replaceState = wrapHist(history.replaceState.bind(history));
+        } catch {}
         // Observe the document root so SPA replacements of <main> are still seen.
-        // Ignore the extension's own UI writes — rewriting the status bar used to
-        // retrigger this observer and schedule another scan every frame.
+        // Skip a rescan ONLY when EVERY added/removed node in the batch is our UI.
         const feedRoot = document.documentElement || document.body;
         new MutationObserver(muts => {
             try {
-                for (const m of muts || []) {
-                    if (!m || !m.target) continue;
-                    const t = m.target;
-                    if (t.id && String(t.id).indexOf('pe-') === 0) continue;
-                    const added = m.addedNodes && m.addedNodes[0];
-                    if (added && added.id && String(added.id).indexOf('pe-') === 0) continue;
-                    if (t.closest && t.closest('#pe-hover-box,#pe-status-bar,#pe-snack,#pe-settings-panel,#pe-settings-backdrop,#pe-help-overlay,#pe-help-backdrop')) continue;
-                    scheduleScan();
-                    break;
-                }
+                if (mutationBatchIsOnlyExtensionUi(muts)) return;
+                scheduleScan();
             } catch {}
         }).observe(feedRoot, { childList: true, subtree: true });
         setInterval(() => _doScanFeed(true), 10000);
@@ -1947,6 +2127,10 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
         }
         return false;
     });
+
+    try {
+        window.__PE_TEST__ = { preloadImage, cachedPreload, HOVER, STATE, CONFIG, syncUserPageInfiniteScroll, noticeSaveFailed, importConfig };
+    } catch {}
 
     init();
 })();

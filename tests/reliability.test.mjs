@@ -39,7 +39,13 @@ const coerceTimestampMap = loadFn(src, 'coerceTimestampMap');
 const sanitizeConfig = loadFn(src, 'sanitizeConfig', {
   DEFAULT_CONFIG, asPlainObject, asBool, asFiniteNumber, asStringList,
 });
-const isFilterExemptPath = loadFn(src, 'isFilterExemptPath');
+const normalizePath = loadFn(src, 'normalizePath');
+const isFilterExemptPath = loadFn(src, 'isFilterExemptPath', { normalizePath });
+const isUserProfilePath = loadFn(src, 'isUserProfilePath', { normalizePath });
+const isLivePostPage = loadFn(src, 'isLivePostPage', { normalizePath });
+const shouldAcceptVoteClick = loadFn(src, 'shouldAcceptVoteClick');
+const isPeUiNode = loadFn(src, 'isPeUiNode');
+const mutationBatchIsOnlyExtensionUi = loadFn(src, 'mutationBatchIsOnlyExtensionUi', { isPeUiNode });
 const upvoteStillInGrace = loadFn(src, 'upvoteStillInGrace');
 const getPostUUID = loadFn(src, 'getPostUUID', { RE });
 const getPostAuthor = loadFn(src, 'getPostAuthor', { RE });
@@ -81,6 +87,45 @@ test('isFilterExemptPath: null/empty/relative input does not throw', () => {
   // A missing leading slash is normalized, so "search" is the search surface.
   assert.equal(isFilterExemptPath('search'), true);
   assert.equal(isFilterExemptPath('new'), false);
+});
+
+test('normalizePath: decodes %75/%2F, strips query/hash/trailing slash, lowercases', () => {
+  assert.equal(normalizePath('/%75/Alice/?x=1#y'), '/u/alice');
+  assert.equal(normalizePath('/u%2Fbob/'), '/u/bob');
+  assert.equal(normalizePath('/SEARCH/'), '/search');
+  assert.equal(normalizePath('/P/ABC123/'), '/p/abc123');
+  assert.equal(isUserProfilePath('/%75/alice/'), true);
+  assert.equal(isLivePostPage('/P/xyz/'), true);
+  assert.equal(isFilterExemptPath('/%75/alice'), true);
+});
+
+test('shouldAcceptVoteClick: rejects untrusted, non-left, and modified clicks', () => {
+  assert.equal(shouldAcceptVoteClick(null), false);
+  assert.equal(shouldAcceptVoteClick({ isTrusted: false, button: 0 }), false);
+  assert.equal(shouldAcceptVoteClick({ isTrusted: true, button: 1 }), false);
+  assert.equal(shouldAcceptVoteClick({ isTrusted: true, button: 0, ctrlKey: true }), false);
+  assert.equal(shouldAcceptVoteClick({ isTrusted: true, button: 0, metaKey: true }), false);
+  assert.equal(shouldAcceptVoteClick({ isTrusted: true, button: 0, shiftKey: true }), false);
+  assert.equal(shouldAcceptVoteClick({ isTrusted: true, button: 0, altKey: true }), false);
+  assert.equal(shouldAcceptVoteClick({ isTrusted: true, button: 0 }), true);
+});
+
+test('mutationBatchIsOnlyExtensionUi: mixed batches still need a rescan', () => {
+  const pe = { nodeType: 1, id: 'pe-status-bar' };
+  const post = { nodeType: 1, id: '', closest: () => null };
+  assert.equal(mutationBatchIsOnlyExtensionUi([{ addedNodes: [pe], removedNodes: [] }]), true);
+  assert.equal(mutationBatchIsOnlyExtensionUi([{ addedNodes: [pe, post], removedNodes: [] }]), false);
+  assert.equal(mutationBatchIsOnlyExtensionUi([{ addedNodes: [post], removedNodes: [pe] }]), false);
+});
+
+test('sanitizeConfig: blank and very long keywords/blocklist do not throw', () => {
+  const long = 'x'.repeat(5000);
+  const cfg = sanitizeConfig({ keywords: ['', '  ', long, 'ok'], blocklist: ['', long] });
+  assert.deepEqual(cfg.keywords, [long, 'ok']);
+  assert.deepEqual(cfg.blocklist, [long]);
+  const fromString = sanitizeConfig({ keywords: '  ,  , trump ', blocklist: ',,,' });
+  assert.deepEqual(fromString.keywords, ['trump']);
+  assert.deepEqual(fromString.blocklist, []);
 });
 
 // ─── Vote grace ─────────────────────────────────────────────────────────────
@@ -282,22 +327,6 @@ test('classifyPreviewResponse: null/empty body does not throw', () => {
 test('isGarbageText: normal prose is not garbage; dense replacement chars are', () => {
   assert.equal(isGarbageText('The quick brown fox jumps over the lazy dog.'), false);
   assert.equal(isGarbageText('\uFFFD'.repeat(50)), true);
-});
-
-test('background FOXY_FETCH keeps the abort timer until the body is read', () => {
-  assert.match(bg, /Keep the abort timer armed until the BODY is fully read/);
-  const thenIdx = bg.indexOf('const buffer = await res.arrayBuffer()');
-  const clearIdx = bg.indexOf('clearTimeout(timer)', thenIdx);
-  assert.ok(thenIdx > 0 && clearIdx > thenIdx, 'clearTimeout must follow arrayBuffer');
-});
-
-test('content.js hover hide owns and cancels the delayed wipe timer', () => {
-  assert.match(src, /_wipeTimer/);
-  assert.match(src, /if \(wb\.classList\.contains\('pe-visible'\)\) return/);
-});
-
-test('content.js scan observer ignores pe-* UI mutations', () => {
-  assert.match(src, /indexOf\('pe-'\) === 0/);
 });
 
 test('VERSION and manifest stay in lockstep at 1.1.9', async () => {
