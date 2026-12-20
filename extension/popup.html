@@ -5,63 +5,193 @@
 <title>GAW Awesomizer</title>
 <style>
   :root {
-    --bg: #111; --bg2: #1a1a1a; --bg3: #242424; --border: #2a2a2a;
-    --text: #E0E0E0; --text2: #888; --text3: #555;
-    --accent: #4A9EFF; --green: #34C759; --red: #FF453A; --warn: #FF9F0A;
+    --bg: #161616;
+    --bg2: #262626;
+    --bg3: #393939;
+    --border: #393939;
+    --text: #f4f4f4;
+    --text2: #c6c6c6;
+    --text3: #8d8d8d;
+    --accent: #0f62fe;
+    --green: #24a148;
+    --red: #da1e28;
   }
   * { box-sizing: border-box; }
   body {
-    margin: 0; width: 280px; background: var(--bg); color: var(--text);
-    font: 13px -apple-system, system-ui, sans-serif;
+    margin: 0;
+    width: 280px;
+    background: var(--bg);
+    color: var(--text);
+    font: 12px "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
   }
   .header {
-    display: flex; align-items: center; gap: 10px; padding: 14px 16px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
     border-bottom: 1px solid var(--border);
   }
-  .header img { width: 32px; height: 32px; border-radius: 8px; }
-  .header .title { font-weight: 700; font-size: 15px; }
+  .header img { width: 20px; height: 20px; flex: 0 0 auto; }
+  .header .brand { min-width: 0; flex: 1; }
+  .header .title { font-weight: 600; font-size: 13px; line-height: 1.2; white-space: nowrap; }
   .header .version { color: var(--text3); font-size: 10px; }
-  .body { padding: 14px 16px; }
-  .row {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 8px 0;
+  .chip {
+    margin-left: auto;
+    border: 1px solid var(--border);
+    background: var(--bg2);
+    color: var(--text2);
+    font-size: 10px;
+    line-height: 16px;
+    padding: 0 6px;
+    white-space: nowrap;
   }
-  .stat { text-align: center; flex: 1; background: var(--bg2); border-radius: 8px; padding: 8px 4px; margin: 0 3px; }
-  .stat b { display: block; font-size: 17px; color: var(--accent); }
-  .stat span { font-size: 9px; color: var(--text3); text-transform: uppercase; }
-  .stats-row { display: flex; margin: 4px -3px 10px; }
+  .body { padding: 8px 10px 10px; }
+  .save-error {
+    display: none;
+    border: 1px solid var(--red);
+    color: #ff8389;
+    background: #2a1215;
+    padding: 4px 6px;
+    margin-bottom: 6px;
+    font-size: 11px;
+    line-height: 16px;
+  }
+  .save-error.show { display: block; }
+  .hint, .note {
+    color: var(--text3);
+    font-size: 10px;
+    line-height: 14px;
+    margin: 0 0 6px;
+  }
+  .stats-row {
+    display: flex;
+    gap: 4px;
+    margin-bottom: 8px;
+  }
+  .stat {
+    flex: 1;
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    padding: 4px 4px 3px;
+    text-align: center;
+  }
+  .stat b { display: block; font-size: 13px; color: var(--text); font-weight: 600; }
+  .stat span { font-size: 9px; color: var(--text3); text-transform: uppercase; letter-spacing: .04em; }
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 24px;
+    padding: 2px 0;
+    border-bottom: 1px solid #262626;
+  }
+  .row label { color: var(--text2); cursor: pointer; }
   .toggle {
-    width: 36px; height: 20px; appearance: none; background: var(--bg2);
-    border-radius: 10px; position: relative; cursor: pointer; border: 1px solid var(--border);
+    width: 28px;
+    height: 14px;
+    appearance: none;
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    position: relative;
+    cursor: pointer;
+    margin: 0;
   }
   .toggle::after {
-    content: ''; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px;
-    background: var(--text2); border-radius: 50%; transition: all .15s;
+    content: '';
+    position: absolute;
+    top: 1px;
+    left: 1px;
+    width: 10px;
+    height: 10px;
+    background: var(--text2);
   }
   .toggle:checked { background: var(--green); border-color: var(--green); }
-  .toggle:checked::after { left: 17px; background: #fff; }
-  .btn {
-    width: 100%; background: var(--bg2); border: 1px solid var(--border); color: var(--text);
-    padding: 9px; border-radius: 8px; cursor: pointer; font-size: 12px; font-weight: 600;
-    margin-top: 8px;
+  .toggle:checked::after { left: 15px; background: #fff; }
+  .toggle:focus-visible,
+  .btn:focus-visible,
+  .hr-btn:focus-visible {
+    outline: 2px solid #0f62fe;
+    outline-offset: 1px;
   }
-  .btn:hover { background: var(--bg3); }
+  .hours {
+    display: flex;
+    gap: 3px;
+    padding: 6px 0 4px;
+  }
+  .hr-btn {
+    flex: 1;
+    height: 22px;
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    color: var(--text2);
+    font-size: 10px;
+    cursor: pointer;
+    padding: 0;
+  }
+  .hr-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn {
+    width: 100%;
+    height: 26px;
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    cursor: pointer;
+    font-size: 11px;
+    font-weight: 600;
+    margin-top: 6px;
+    padding: 0 8px;
+  }
+  .btn:hover:not(:disabled) { background: var(--bg3); }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn.primary:hover { filter: brightness(1.1); }
-  .empty { text-align: center; padding: 20px 8px; color: var(--text2); font-size: 12px; line-height: 1.5; }
-  .footer { padding: 8px 16px; border-top: 1px solid var(--border); text-align: center; font-size: 10px; color: var(--text3); }
+  .btn:disabled,
+  .btn.primary:disabled {
+    background: var(--bg2);
+    border-color: var(--border);
+    color: var(--text3);
+    cursor: default;
+  }
+  .footer {
+    padding: 6px 10px;
+    border-top: 1px solid var(--border);
+    text-align: left;
+    font-size: 10px;
+    color: var(--text3);
+  }
 </style>
 </head>
 <body>
   <div class="header">
     <img src="icons/icon48.png" alt="">
-    <div>
+    <div class="brand">
       <div class="title">GAW Awesomizer</div>
       <div class="version" id="version"></div>
     </div>
+    <div class="chip" id="siteChip">Active on GAW / PDW</div>
   </div>
   <div class="body" id="body">
-    <div class="empty">Checking GAW / PDW…</div>
+    <div class="save-error" id="saveError" role="alert">Settings not saved</div>
+    <div class="hint" id="tabHint" hidden></div>
+    <div class="note" id="divergeNote" hidden>Showing GAW settings; changes apply to both</div>
+    <div class="stats-row">
+      <div class="stat"><b id="visCount">—</b><span>Visible</span></div>
+      <div class="stat"><b id="hidCount">—</b><span>Hidden</span></div>
+      <div class="stat"><b id="hrsCount">8h</b><span>Age filter</span></div>
+    </div>
+    <div class="row"><label for="enabledToggle">Enabled</label><input type="checkbox" class="toggle" id="enabledToggle" aria-label="Enabled" checked></div>
+    <div class="row"><label for="hideUpToggle">Hide upvoted</label><input type="checkbox" class="toggle" id="hideUpToggle" aria-label="Hide upvoted" checked></div>
+    <div class="row"><label for="hideDownToggle">Hide downvoted</label><input type="checkbox" class="toggle" id="hideDownToggle" aria-label="Hide downvoted" checked></div>
+    <div class="row"><label for="hoverToggle">Hover zoom</label><input type="checkbox" class="toggle" id="hoverToggle" aria-label="Hover zoom" checked></div>
+    <div class="hours" id="hoursRow">
+      <button class="hr-btn" data-h="1">1h</button>
+      <button class="hr-btn" data-h="2">2h</button>
+      <button class="hr-btn" data-h="4">4h</button>
+      <button class="hr-btn active" data-h="8">8h</button>
+      <button class="hr-btn" data-h="12">12h</button>
+      <button class="hr-btn" data-h="24">24h</button>
+    </div>
+    <button class="btn primary" id="openSettings">Open Settings Panel</button>
+    <button class="btn" id="openHelp">Show Keyboard Shortcuts</button>
+    <div class="hint" id="actionHint" hidden>Open greatawakening.win or patriots.win to use these</div>
   </div>
   <div class="footer">Power User for GAW + PDW</div>
   <script src="popup.js"></script>

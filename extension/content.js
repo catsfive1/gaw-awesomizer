@@ -6,11 +6,113 @@
 (async function() {
     'use strict';
 
-    const VERSION = '1.1.8';
+    const VERSION = '1.1.10';
     const SCRIPT_NAME = 'GAW Awesomizer';
 
     if (window.__PE_INIT) return;
     window.__PE_INIT = true;
+
+    // Shared path normalizer — filter gating, /u/ lifecycle, and post-page
+    // checks all go through this so %75/%2F, case, query, hash, and trailing
+    // slashes cannot reopen a gated surface.
+    function normalizePath(pathname) {
+        let p = String(pathname == null ? '' : pathname);
+        const q = p.indexOf('?'); if (q >= 0) p = p.slice(0, q);
+        const h = p.indexOf('#'); if (h >= 0) p = p.slice(0, h);
+        try { p = decodeURIComponent(p); } catch (e) {}
+        p = p.toLowerCase();
+        if (!p) p = '/';
+        if (p.charAt(0) !== '/') p = '/' + p;
+        if (p.length > 1) p = p.replace(/\/+$/, '');
+        return p;
+    }
+    function isUserProfilePath(pathname) {
+        const p = normalizePath(pathname);
+        return p === '/u' || p.indexOf('/u/') === 0;
+    }
+    function userProfileName(pathname) {
+        const p = normalizePath(pathname);
+        if (p.indexOf('/u/') !== 0) return '';
+        return p.slice(3).split('/')[0] || '';
+    }
+    function isLivePostPage(pathname) {
+        const p = normalizePath(pathname == null && typeof location !== 'undefined' ? location.pathname : pathname);
+        return /(^|\/)p\/[^\/]+/.test(p);
+    }
+    function isFilterExemptPath(pathname) {
+        const p = normalizePath(pathname);
+        if (p === '/search' || p.indexOf('/search/') === 0) return true;
+        if (p === '/u' || p.indexOf('/u/') === 0) return true;
+        if (/(^|\/)p\/[^\/]+/.test(p)) return true;
+        return false;
+    }
+
+    // Duplicate-engine stand-down. After an extension reload the previous
+    // copy is dead but its DOM claim remains, so standing down on ANY claim
+    // left the tab with zero UI. Ping synchronously for a LIVE owner; stand
+    // down only if one answers. Otherwise take over the stale claim.
+    const ENGINE_CLAIM = 'awesomizer';
+    const ENGINE_OWNER_ID = 'pe-' + Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
+    const PE_PING = 'pe-engine-ping';
+    const PE_PONG = 'pe-engine-pong';
+    function extensionContextAlive() {
+        try { return !!(chrome.runtime && chrome.runtime.id); } catch { return false; }
+    }
+    function pingLiveOwner() {
+        let alive = false;
+        const onPong = (e) => {
+            if (e && e.detail && e.detail.alive && e.detail.owner && e.detail.owner !== ENGINE_OWNER_ID) alive = true;
+        };
+        try {
+            document.addEventListener(PE_PONG, onPong);
+            document.dispatchEvent(new CustomEvent(PE_PING, { detail: { from: ENGINE_OWNER_ID } }));
+        } catch {}
+        try { document.removeEventListener(PE_PONG, onPong); } catch {}
+        return alive;
+    }
+    function cleanupLeftoverPeUi() {
+        const ids = ['pe-hover-box', 'pe-status-bar', 'pe-styles', 'pe-snack', 'pe-up-counter', 'pe-up-style', 'pe-help-overlay', 'pe-help-backdrop', 'pe-settings-panel', 'pe-settings-backdrop'];
+        for (const id of ids) { try { const el = document.getElementById(id); if (el) el.remove(); } catch {} }
+    }
+    let _pingBound = false;
+    function bindOwnerPing() {
+        if (_pingBound) return;
+        _pingBound = true;
+        document.addEventListener(PE_PING, (e) => {
+            if (!e || !e.detail || e.detail.from === ENGINE_OWNER_ID) return;
+            if (!extensionContextAlive()) return;
+            try {
+                document.dispatchEvent(new CustomEvent(PE_PONG, { detail: { alive: true, owner: ENGINE_OWNER_ID } }));
+            } catch {}
+        });
+    }
+    function claimEngineOrStandDown() {
+        try {
+            const claimed = document.documentElement.getAttribute('data-pe-engine');
+            const owner = document.documentElement.getAttribute('data-pe-owner');
+            if (claimed && claimed !== ENGINE_CLAIM) {
+                console.log(`[PE] ${VERSION} standing down at load — engine "${claimed}" already claimed this page`);
+                return false;
+            }
+            if (owner === ENGINE_OWNER_ID) {
+                bindOwnerPing();
+                return true;
+            }
+            if ((claimed === ENGINE_CLAIM || (owner && owner !== ENGINE_OWNER_ID)) && pingLiveOwner()) {
+                console.log(`[PE] ${VERSION} standing down at load — live owner answered ping`);
+                return false;
+            }
+            if (claimed) cleanupLeftoverPeUi();
+            document.documentElement.setAttribute('data-pe-engine', ENGINE_CLAIM);
+            document.documentElement.setAttribute('data-pe-owner', ENGINE_OWNER_ID);
+            window.__PE_ENGINE_OWNER = ENGINE_OWNER_ID;
+            bindOwnerPing();
+            return true;
+        } catch {
+            return true;
+        }
+    }
+    if (!claimEngineOrStandDown()) return;
 
     // =========================================================================
     // MV3 SHIM LAYER — replaces Tampermonkey's GM_* API surface.
@@ -18,14 +120,48 @@
     // below is untouched from the original script; only these four shims are
     // new, so the whole rest of the port is a byte-for-byte behavioral match.
     // =========================================================================
-    const STORAGE = await chrome.storage.local.get(null);
+    // chrome.storage can throw if the extension context was invalidated, and a
+    // corrupted profile can return a non-object. Never let that abort boot —
+    // fall back to an empty snapshot so DEFAULT_CONFIG and empty vote sets win.
+    let STORAGE = {};
+    try {
+        const snap = await chrome.storage.local.get(null);
+        if (snap && typeof snap === 'object' && !Array.isArray(snap)) STORAGE = snap;
+    } catch (e) {
+        console.log('[PE] storage read failed, using defaults:', e && e.message);
+        STORAGE = {};
+    }
 
-    function GM_getValue(key, def) { return STORAGE[key] !== undefined ? STORAGE[key] : def; }
-    function GM_setValue(key, value) { STORAGE[key] = value; chrome.storage.local.set({ [key]: value }); }
+    function GM_getValue(key, def) {
+        if (!STORAGE || typeof STORAGE !== 'object') return def;
+        return STORAGE[key] !== undefined ? STORAGE[key] : def;
+    }
+    let _saveFailNoticeAt = 0;
+    function noticeSaveFailed() {
+        const now = Date.now();
+        if (now - _saveFailNoticeAt < 30000) return;
+        _saveFailNoticeAt = now;
+        try { showSnack('Settings not saved', 'warn', 4000); } catch {}
+        try { console.log('[PE] Settings not saved'); } catch {}
+    }
+    function GM_setValue(key, value) {
+        if (!STORAGE || typeof STORAGE !== 'object') STORAGE = {};
+        STORAGE[key] = value;
+        try {
+            chrome.storage.local.set({ [key]: value }, () => {
+                try {
+                    if (chrome.runtime && chrome.runtime.lastError) noticeSaveFailed();
+                } catch { noticeSaveFailed(); }
+            });
+        } catch (e) {
+            noticeSaveFailed();
+        }
+    }
 
     function GM_setClipboard(text) {
         navigator.clipboard.writeText(text).catch(() => {
             try {
+                if (!document.body) return;
                 const ta = document.createElement('textarea');
                 ta.value = text;
                 ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0';
@@ -56,7 +192,7 @@
             if (response.error) { if (onerror) onerror(); return; }
             // v1.1.8: the relay classifies the body (classifyPreviewResponse) —
             // kind + contentType ride along so fetchOG never text-parses binary.
-            if (onload) onload({ status: response.status, responseText: response.text, kind: response.kind, contentType: response.contentType });
+            if (onload) onload({ status: response.status, responseText: response.text == null ? '' : String(response.text), kind: response.kind, contentType: response.contentType });
         });
     }
 
@@ -67,22 +203,60 @@
     // original: it only uses same-origin fetch(), which content scripts can
     // do directly without the background relay.
     // =========================================================================
+    let _userScrollCtl = null;
+    let _lastPathname = '';
+    function syncPathnameIfChanged() {
+        const now = normalizePath(window.location.pathname);
+        if (_lastPathname && now === _lastPathname) return false;
+        _lastPathname = now;
+        try { syncUserPageInfiniteScroll(); } catch {}
+        try { if (typeof scheduleFullRescan === 'function') scheduleFullRescan(); } catch {}
+        return true;
+    }
+    function cleanupInflightLoader(loader) {
+        if (!loader) return false;
+        try { loader.remove(); return true; } catch { return false; }
+    }
+    function resetInflightFlag(flags, which) {
+        if (!flags || typeof flags !== 'object') return false;
+        if (which === 'page') { flags.loading = false; return true; }
+        if (which === 'api') { flags.apiLoading = false; return true; }
+        return false;
+    }
+    function syncUserPageInfiniteScroll() {
+        const onUser = isUserProfilePath(window.location.pathname);
+        const user = onUser ? userProfileName(window.location.pathname) : '';
+        if (onUser && user) {
+            if (_userScrollCtl && _userScrollCtl.username === user) return;
+            if (_userScrollCtl) { try { _userScrollCtl.teardown(); } catch {} _userScrollCtl = null; }
+            try { _userScrollCtl = injectUserPageInfiniteScroll(); } catch (e) { console.log('[PE] infinite scroll failed:', e && e.message); }
+            return;
+        }
+        if (_userScrollCtl) { try { _userScrollCtl.teardown(); } catch {} _userScrollCtl = null; }
+    }
     function injectUserPageInfiniteScroll() {
         console.log('[PE] User page infinite scroll: starting');
-        const pathMatch = window.location.pathname.match(/^\/u\/([^\/]+)/i);
-        if (!pathMatch) return;
-        const username = pathMatch[1];
+        const username = userProfileName(window.location.pathname);
+        if (!username) return null;
         const host = window.location.hostname;
         const base = `https://${host}`;
 
-        let loading = false;
+        const pageFlags = { loading: false };
         let allDone = false;
         let postsContainer = null;
         let nextUrl = null;
         let totalLoaded = 0;
         let pageNum = 1;
+        let startTries = 0;
+        let scrollBound = false;
+        let tornDown = false;
+        let fetchMore = null;
+        const timers = [];
+        const later = (fn, ms) => { const id = setTimeout(fn, ms); timers.push(id); return id; };
+        const onThisProfile = () => !tornDown && isUserProfilePath(window.location.pathname) && userProfileName(window.location.pathname) === username;
 
         const style = document.createElement('style');
+        style.id = 'pe-up-style';
         style.textContent = `
             .pe-up-loader { text-align:center;padding:20px;color:#4A9EFF;font:13px -apple-system,system-ui,sans-serif; }
             .pe-up-spinner { width:20px;height:20px;border:2px solid #2a2a2a;border-top-color:#4A9EFF;border-radius:50%;animation:pe-up-spin .8s linear infinite;display:inline-block;margin-right:8px;vertical-align:middle; }
@@ -131,6 +305,7 @@
         }
 
         function updateCounter() {
+            if (!onThisProfile()) return;
             let counter = document.getElementById('pe-up-counter');
             if (!counter) {
                 counter = document.createElement('div');
@@ -141,9 +316,13 @@
             counter.textContent = `PE: ${totalLoaded} posts loaded` + (allDone ? ' (all)' : ` (page ${pageNum})`);
         }
 
+        function abandonInflight(loader) {
+            cleanupInflightLoader(loader);
+            resetInflightFlag(pageFlags, 'page');
+        }
         async function loadNextPage() {
-            if (loading || allDone || !nextUrl) return;
-            loading = true;
+            if (!onThisProfile() || pageFlags.loading || allDone || !nextUrl) return;
+            pageFlags.loading = true;
 
             const loader = document.createElement('div');
             loader.className = 'pe-up-loader';
@@ -154,8 +333,10 @@
             try {
                 console.log(`[PE] User page: fetching ${nextUrl}`);
                 const resp = await fetch(nextUrl);
-                if (!resp.ok) { allDone = true; loader.remove(); loading = false; return; }
+                if (!onThisProfile()) { abandonInflight(loader); return; }
+                if (!resp.ok) { allDone = true; loader.remove(); pageFlags.loading = false; return; }
                 const html = await resp.text();
+                if (!onThisProfile()) { abandonInflight(loader); return; }
                 const parser = new DOMParser();
                 const doc = parser.parseFromString(html, 'text/html');
                 const newPosts = doc.querySelectorAll('.post');
@@ -190,24 +371,31 @@
                         if (postsContainer) postsContainer.appendChild(end);
                         updateCounter();
                     } else {
-                        setTimeout(() => {
-                            if (!allDone && document.documentElement.scrollHeight <= window.innerHeight + 400) loadNextPage();
+                        later(() => {
+                            if (onThisProfile() && !allDone && document.documentElement.scrollHeight <= window.innerHeight + 400) loadNextPage();
                         }, 200);
                     }
                 }
             } catch (e) {
+                if (!onThisProfile()) { abandonInflight(loader); return; }
                 console.error('[PE] User page load error:', e);
                 loader.remove();
                 allDone = true;
             }
-            loading = false;
+            pageFlags.loading = false;
         }
 
         function start() {
+            if (!onThisProfile()) return;
             postsContainer = findPostsContainer();
             if (!postsContainer) {
+                startTries++;
+                if (startTries > 20) {
+                    console.warn('[PE] User page: no posts container found after retries, giving up');
+                    return;
+                }
                 console.warn('[PE] User page: no posts container found, retrying...');
-                setTimeout(start, 500);
+                later(start, 500);
                 return;
             }
 
@@ -221,28 +409,31 @@
                 return;
             }
 
+            fetchMore = loadNextPage;
             updateCounter();
 
-            window.addEventListener('scroll', () => {
-                if (allDone || loading) return;
-                const scrollBottom = window.innerHeight + window.scrollY;
-                const docHeight = document.documentElement.scrollHeight;
-                if (scrollBottom >= docHeight - 800) loadNextPage();
-            }, { passive: true });
+            if (!scrollBound) {
+                scrollBound = true;
+                window.addEventListener('scroll', onScrollAny);
+            }
 
-            setTimeout(() => {
-                if (!allDone && document.documentElement.scrollHeight <= window.innerHeight + 400) loadNextPage();
+            later(() => {
+                if (onThisProfile() && !allDone && document.documentElement.scrollHeight <= window.innerHeight + 400) loadNextPage();
             }, 500);
         }
 
         async function loadViaApi() {
             const apiBase = `https://${host}`;
             let apiPage = 1;
-            let apiLoading = false;
+            const apiFlags = { apiLoading: false };
+            function abandonApiInflight(loader) {
+                cleanupInflightLoader(loader);
+                resetInflightFlag(apiFlags, 'api');
+            }
 
             async function fetchApiPage() {
-                if (apiLoading || allDone) return;
-                apiLoading = true;
+                if (!onThisProfile() || apiFlags.apiLoading || allDone) return;
+                apiFlags.apiLoading = true;
 
                 const loader = document.createElement('div');
                 loader.className = 'pe-up-loader';
@@ -254,8 +445,10 @@
                     const url = `${apiBase}/api/v2/user/posts.json?user=${encodeURIComponent(username)}&sort=new&page=${apiPage}`;
                     console.log(`[PE] User page API: ${url}`);
                     const resp = await fetch(url);
-                    if (!resp.ok) { allDone = true; loader.remove(); apiLoading = false; return; }
+                    if (!onThisProfile()) { abandonApiInflight(loader); return; }
+                    if (!resp.ok) { allDone = true; loader.remove(); apiFlags.apiLoading = false; return; }
                     const data = await resp.json();
+                    if (!onThisProfile()) { abandonApiInflight(loader); return; }
                     loader.remove();
 
                     if (!data.posts || data.posts.length === 0) {
@@ -271,6 +464,9 @@
                             div.style.cssText = 'padding:12px 16px;border-bottom:1px solid #2a2a2a;';
                             const postUrl = `${base}/p/${post.uuid || post.id}`;
                             const age = post.created ? Math.round((Date.now() / 1000 - post.created) / 3600) : '?';
+                            if (post.uuid && post.id) setUuidId(post.uuid, String(post.id));
+                            if (post.id) div.setAttribute('data-id', String(post.id));
+                            if (post.uuid) div.dataset.peUuid = String(post.uuid);
                             div.innerHTML = `
                                 <div style="display:flex;gap:12px;align-items:flex-start;">
                                     <div style="text-align:center;min-width:40px;">
@@ -279,7 +475,7 @@
                                     <div style="flex:1;">
                                         <a href="${postUrl}" style="color:#4A9EFF;text-decoration:none;font-size:15px;font-weight:600;line-height:1.3;">${escHtml(post.title || 'Untitled')}</a>
                                         ${post.link ? `<div style="font-size:11px;color:#555;margin-top:2px;">${escHtml(post.link.substring(0, 80))}</div>` : ''}
-                                        <div style="font-size:11px;color:#888;margin-top:4px;">${age}h ago • ${post.comment_count || 0} comments</div>
+                                        <div style="font-size:11px;color:#888;margin-top:4px;">${age}h ago • <a class="comments" href="${postUrl}">${post.comment_count || 0} comments</a></div>
                                     </div>
                                     ${post.preview?.url ? `<img src="${post.preview.url}" style="width:70px;height:50px;object-fit:cover;border-radius:4px;">` : ''}
                                 </div>`;
@@ -289,45 +485,70 @@
                         updateCounter();
                         console.log(`[PE] User page API: page ${apiPage} (${data.posts.length} posts, ${totalLoaded} total)`);
 
-                        setTimeout(() => {
-                            if (!allDone && document.documentElement.scrollHeight <= window.innerHeight + 400) fetchApiPage();
+                        later(() => {
+                            if (onThisProfile() && !allDone && document.documentElement.scrollHeight <= window.innerHeight + 400) fetchApiPage();
                         }, 200);
                     }
                 } catch (e) {
+                    if (!onThisProfile()) { abandonApiInflight(loader); return; }
                     console.error('[PE] User page API error:', e);
                     loader?.remove();
                     allDone = true;
                 }
-                apiLoading = false;
+                apiFlags.apiLoading = false;
             }
 
+            fetchMore = fetchApiPage;
             updateCounter();
 
-            window.addEventListener('scroll', () => {
-                if (allDone || apiLoading) return;
-                if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 800) fetchApiPage();
-            }, { passive: true });
+            if (!scrollBound) {
+                scrollBound = true;
+                window.addEventListener('scroll', onScrollAny);
+            }
 
-            setTimeout(() => {
-                if (!allDone && document.documentElement.scrollHeight <= window.innerHeight + 400) fetchApiPage();
+            later(() => {
+                if (onThisProfile() && !allDone && document.documentElement.scrollHeight <= window.innerHeight + 400) fetchApiPage();
             }, 500);
+        }
+
+        function onScrollAny() {
+            if (!onThisProfile() || allDone || pageFlags.loading) return;
+            if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 800) {
+                if (fetchMore) fetchMore();
+            }
         }
 
         function escHtml(s) { const d = document.createElement('div'); d.textContent = s || ''; return d.innerHTML; }
 
-        if (document.readyState === 'complete') setTimeout(start, 100);
-        else window.addEventListener('load', () => setTimeout(start, 300));
+        if (document.readyState === 'complete') later(start, 100);
+        else window.addEventListener('load', onWinLoad);
+        function onWinLoad() { later(start, 300); }
+
+        function teardown() {
+            tornDown = true;
+            allDone = true;
+            for (const id of timers) { try { clearTimeout(id); } catch {} }
+            timers.length = 0;
+            try { window.removeEventListener('scroll', onScrollAny); } catch {}
+            try { window.removeEventListener('load', onWinLoad); } catch {}
+            try { style.remove(); } catch {}
+            try { const c = document.getElementById('pe-up-counter'); if (c) c.remove(); } catch {}
+            try { document.querySelectorAll('.pe-up-loader, .pe-up-end').forEach(el => el.remove()); } catch {}
+        }
+
+        return { username, teardown };
     }
 
     // =========================================================================
     // USER PAGE EARLY EXIT
     // =========================================================================
-    const path = window.location.pathname.toLowerCase();
-    if (path.startsWith('/u/')) {
+    // Profile pages still get infinite scroll, but the rest of the engine now
+    // continues: feed filters are gated live in _filterPost, and SPA navigation
+    // off /u/ used to leave the tab with no engine at all (early return).
+    if (isUserProfilePath(window.location.pathname)) {
         console.log('[PE] User profile page — infinite scroll mode');
-        injectUserPageInfiniteScroll();
-        return;
     }
+    syncUserPageInfiniteScroll();
 
     // Console error capture
     const consoleErrors = [];
@@ -443,14 +664,77 @@
     const DEFAULT_CONFIG = { enabled: true, maxHours: 8, hideUpvoted: true, hideDownvoted: true, hideSidebar: true, hoverZoom: true, safeMode: false, debugMode: true, autoAdvance: true, showDomainBadges: true, showVoteIndicators: true, keywords: [], blocklist: [], minScore: 0 };
 
     const CONFIG_STORAGE_KEY = 'pe_config_' + SITE.siteKey;
-    function loadSiteConfig() { const s = GM_getValue(CONFIG_STORAGE_KEY, null); if (s) return { ...DEFAULT_CONFIG, ...s }; return { ...DEFAULT_CONFIG, ...GM_getValue('pe_config', {}) }; }
+    function asPlainObject(v) { return v && typeof v === 'object' && !Array.isArray(v) ? v : null; }
+    function asBool(v, def) {
+        if (typeof v === 'boolean') return v;
+        if (v === 1 || v === 'true' || v === '1') return true;
+        if (v === 0 || v === 'false' || v === '0' || v === '') return false;
+        return def;
+    }
+    function asFiniteNumber(v, def) {
+        const n = typeof v === 'number' ? v : (typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN);
+        return Number.isFinite(n) ? n : def;
+    }
+    function asStringList(v) {
+        if (Array.isArray(v)) return v.map(x => String(x).trim()).filter(Boolean);
+        if (typeof v === 'string') return v.split(',').map(s => s.trim()).filter(Boolean);
+        return [];
+    }
+    function coerceIdSet(v) {
+        const out = new Set();
+        const arr = Array.isArray(v) ? v : (v && typeof v === 'object' ? Object.values(v) : []);
+        for (const id of arr) {
+            if (id == null || id === '') continue;
+            if (typeof id === 'object') continue;
+            out.add(String(id));
+        }
+        return out;
+    }
+    function coerceTimestampMap(v) {
+        const out = new Map();
+        let entries = [];
+        if (Array.isArray(v)) entries = v;
+        else if (v && typeof v === 'object') entries = Object.entries(v);
+        for (const pair of entries) {
+            let k, ts;
+            if (Array.isArray(pair) && pair.length >= 2) { k = pair[0]; ts = pair[1]; }
+            else continue;
+            if (k == null || k === '') continue;
+            const n = Number(ts);
+            if (!Number.isFinite(n) || n < 0) continue;
+            out.set(String(k), n);
+        }
+        return out;
+    }
+    function sanitizeConfig(raw) {
+        const src = asPlainObject(raw) || {};
+        const cfg = { ...DEFAULT_CONFIG };
+        cfg.enabled = asBool(src.enabled, DEFAULT_CONFIG.enabled);
+        cfg.hideUpvoted = asBool(src.hideUpvoted, DEFAULT_CONFIG.hideUpvoted);
+        cfg.hideDownvoted = asBool(src.hideDownvoted, DEFAULT_CONFIG.hideDownvoted);
+        cfg.hideSidebar = asBool(src.hideSidebar, DEFAULT_CONFIG.hideSidebar);
+        cfg.hoverZoom = asBool(src.hoverZoom, DEFAULT_CONFIG.hoverZoom);
+        cfg.debugMode = asBool(src.debugMode, DEFAULT_CONFIG.debugMode);
+        cfg.autoAdvance = asBool(src.autoAdvance, DEFAULT_CONFIG.autoAdvance);
+        cfg.showDomainBadges = asBool(src.showDomainBadges, DEFAULT_CONFIG.showDomainBadges);
+        cfg.showVoteIndicators = asBool(src.showVoteIndicators, DEFAULT_CONFIG.showVoteIndicators);
+        const hours = asFiniteNumber(src.maxHours, DEFAULT_CONFIG.maxHours);
+        cfg.maxHours = hours < 0 ? DEFAULT_CONFIG.maxHours : hours;
+        const score = asFiniteNumber(src.minScore, DEFAULT_CONFIG.minScore);
+        cfg.minScore = score < 0 ? 0 : score;
+        cfg.keywords = asStringList(src.keywords);
+        cfg.blocklist = asStringList(src.blocklist);
+        cfg.safeMode = false; // session-only; never restored from disk
+        return cfg;
+    }
+    function loadSiteConfig() {
+        const site = asPlainObject(GM_getValue(CONFIG_STORAGE_KEY, null));
+        if (site) return sanitizeConfig(site);
+        return sanitizeConfig(GM_getValue('pe_config', {}));
+    }
     let CONFIG = loadSiteConfig();
     // safeMode is a session-only toggle, never persisted across reloads
     CONFIG.safeMode = false;
-    if (typeof CONFIG.maxHours !== 'number' || CONFIG.maxHours < 0) CONFIG.maxHours = 8;
-    if (!Array.isArray(CONFIG.keywords)) CONFIG.keywords = [];
-    if (!Array.isArray(CONFIG.blocklist)) CONFIG.blocklist = [];
-    if (typeof CONFIG.minScore !== 'number') CONFIG.minScore = 0;
 
     const MAX_VOTES = 2000;
     const READ_HIDE_TTL_MS = 24 * 3600000;
@@ -458,11 +742,75 @@
     // AT LEAST 2 minutes before hide-upvoted may remove it. Applies to hotkey votes
     // (handleVote) and native-arrow votes (DOM-sync path) alike.
     const VOTE_GRACE_MS = 2 * 60 * 1000;
+    // Native-arrow clicks recorded this session. Hydration that paints .active
+    // after first scan must NOT look like a fresh user click.
+    const NATIVE_UP_CLICKS = new Set();
+    let _lastVoteKey = '', _lastVoteAt = 0;
+
+    function isPeUiNode(n) {
+        if (!n) return true;
+        if (n.nodeType && n.nodeType !== 1) return true;
+        const id = n.id ? String(n.id) : '';
+        if (id.indexOf('pe-') === 0) return true;
+        try {
+            if (n.closest && n.closest('#pe-hover-box,#pe-status-bar,#pe-snack,#pe-settings-panel,#pe-settings-backdrop,#pe-help-overlay,#pe-help-backdrop,#pe-up-counter')) return true;
+        } catch {}
+        return false;
+    }
+    function mutationBatchIsOnlyExtensionUi(muts) {
+        let saw = false;
+        for (const m of muts || []) {
+            if (!m) continue;
+            const lists = [m.addedNodes, m.removedNodes];
+            for (const list of lists) {
+                if (!list || !list.length) continue;
+                for (let i = 0; i < list.length; i++) {
+                    saw = true;
+                    if (!isPeUiNode(list[i])) return false;
+                }
+            }
+        }
+        return saw;
+    }
+    function upvoteStillInGrace(ts, now, graceMs) {
+        const t = Number(ts);
+        const n = Number(now);
+        const g = Number(graceMs);
+        if (!Number.isFinite(t) || t <= 0) return false;
+        if (!Number.isFinite(n) || !Number.isFinite(g) || g < 0) return false;
+        return (n - t) < g;
+    }
+    function voteButtonDirection(el) {
+        if (!el || !el.closest) return null;
+        const btn = el.closest('a[data-direction], button[data-direction], .vote a, .vote button, button.up, button.down, a.up, a.down, [class*="vote"]');
+        if (!btn) return null;
+        const dd = (btn.getAttribute && btn.getAttribute('data-direction') || '').toLowerCase();
+        if (dd === 'up' || dd === 'down') return dd;
+        const cls = (btn.getAttribute && btn.getAttribute('class') || '').toLowerCase();
+        if (cls.includes('count') || cls.includes('score')) return null;
+        if (cls.includes('up') && !cls.includes('down')) return 'up';
+        if (cls.includes('down') && !cls.includes('up')) return 'down';
+        return null;
+    }
+    function shouldAcceptVoteClick(e) {
+        if (!e) return false;
+        if (e.isTrusted !== true) return false;
+        if (e.button != null && e.button !== 0) return false;
+        if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return false;
+        return true;
+    }
+    function voteControlIsActive(postEl, dir) {
+        if (!postEl) return false;
+        const btn = findVoteButton(postEl, dir);
+        if (btn && btn.classList && btn.classList.contains('active')) return true;
+        const vc = postEl.querySelector && postEl.querySelector('.vote[data-vote]');
+        return !!(vc && vc.getAttribute('data-vote') === dir);
+    }
 
     const STATE = {
-        upvotedIDs: new Set(GM_getValue('pe_upvoted', [])), downvotedIDs: new Set(GM_getValue('pe_downvoted', [])),
-        upvoteTimestamps: new Map(GM_getValue('pe_upvote_timestamps', [])),
-        readIDs: new Set(GM_getValue('pe_read', [])), readTimestamps: new Map(GM_getValue('pe_read_timestamps', [])),
+        upvotedIDs: coerceIdSet(GM_getValue('pe_upvoted', [])), downvotedIDs: coerceIdSet(GM_getValue('pe_downvoted', [])),
+        upvoteTimestamps: coerceTimestampMap(GM_getValue('pe_upvote_timestamps', [])),
+        readIDs: coerceIdSet(GM_getValue('pe_read', [])), readTimestamps: coerceTimestampMap(GM_getValue('pe_read_timestamps', [])),
         seenIDs: new Set(), visibleCount: 0, hiddenCount: 0, isHydrated: false,
         prefetchedImages: new Map(), tweetCache: new Map(), textPostCache: new Map(),
         linkCache: new Map(), commentCache: new Map(), userCache: new Map(), uuidToIdMap: new Map(),
@@ -479,7 +827,7 @@
         currentPostUuid: null, currentPostNumericId: null, hoveredPostEl: null,
         currentVideo: null, lastHovered: [], voteLog: [], lastVote: null,
         sessionProcessed: 0, currentPostIndex: -1, visiblePosts: [],
-        hoverPinned: false, scrollPos: GM_getValue('pe_scrollPos', 0),
+        hoverPinned: false, scrollPos: asFiniteNumber(GM_getValue('pe_scrollPos', 0), 0),
         helpOverlayOpen: false, undoPending: null, undoTimer: null, idbHiddenCount: 0,
         scanStats: { total: 0, newPosts: 0, filtered: 0, decorated: 0, lastMs: 0 }, filterDirty: false
     };
@@ -510,6 +858,7 @@
         document.getElementById('pe-snack')?.remove();
         const el = document.createElement('div'); el.id = 'pe-snack'; el.className = `pe-snack pe-snack-${type || 'info'}`;
         if (typeof msg === 'string' && msg.includes('<')) el.innerHTML = msg; else el.textContent = msg;
+        if (!document.body) return el;
         document.body.appendChild(el); requestAnimationFrame(() => el.classList.add('pe-snack-show'));
         setTimeout(() => { el.classList.remove('pe-snack-show'); setTimeout(() => el.remove(), 300); }, duration || 2000);
         return el;
@@ -521,7 +870,8 @@
     function _doSave() { try {
         [STATE.upvotedIDs, STATE.downvotedIDs, STATE.readIDs].forEach(s => { if (s.size > MAX_VOTES) { const a = [...s].slice(-MAX_VOTES); s.clear(); a.forEach(i => s.add(i)); } });
         [STATE.upvoteTimestamps, STATE.readTimestamps].forEach(m => { if (m.size > MAX_VOTES) { const e = [...m].slice(-MAX_VOTES); m.clear(); e.forEach(([k,v]) => m.set(k,v)); } });
-        GM_setValue(CONFIG_STORAGE_KEY, CONFIG); GM_setValue('pe_upvoted', [...STATE.upvotedIDs]); GM_setValue('pe_downvoted', [...STATE.downvotedIDs]);
+        const persisted = { ...CONFIG, safeMode: false };
+        GM_setValue(CONFIG_STORAGE_KEY, persisted); GM_setValue('pe_upvoted', [...STATE.upvotedIDs]); GM_setValue('pe_downvoted', [...STATE.downvotedIDs]);
         GM_setValue('pe_upvote_timestamps', [...STATE.upvoteTimestamps]); GM_setValue('pe_read', [...STATE.readIDs]); GM_setValue('pe_read_timestamps', [...STATE.readTimestamps]);
         _stateDirty = false;
     } catch (e) { console.error('[PE] Save', e); } }
@@ -542,8 +892,35 @@
     // =========================================================================
     // POST UTILITIES
     // =========================================================================
-    function getPostUUID(p) { if (!p) return null; if (p.dataset.peUuid) return p.dataset.peUuid; const l = p.querySelector('a[href*="/p/"]'); if (!l) return null; const m = l.getAttribute('href').match(RE.UUID_LINK); if (m) { p.dataset.peUuid = m[1]; return m[1]; } return null; }
-    function getNumericPostId(p) { if (!p) return null; if (p.dataset.peNumericId) return p.dataset.peNumericId; const d = p.getAttribute('data-id'); if (d && RE.NUMERIC_ID_6.test(d)) { p.dataset.peNumericId = d; return d; } let el = p; for (let i = 0; i < 6; i++) { if (el.id && RE.NUMERIC_ID_6.test(el.id)) { p.dataset.peNumericId = el.id; return el.id; } el = el.parentElement; if (!el) break; } const uuid = getPostUUID(p); if (uuid && STATE.uuidToIdMap.has(uuid)) { const n = STATE.uuidToIdMap.get(uuid); p.dataset.peNumericId = n; return n; } if (STATE.isPostPage && STATE.currentPostNumericId) { p.dataset.peNumericId = STATE.currentPostNumericId; return STATE.currentPostNumericId; } return null; }
+    function getPostUUID(p) { if (!p || !p.querySelector) return null; if (p.dataset && p.dataset.peUuid) return p.dataset.peUuid; const l = p.querySelector('a[href*="/p/"]'); if (!l) return null; const href = l.getAttribute && l.getAttribute('href'); if (!href) return null; const m = href.match(RE.UUID_LINK); if (m) { if (p.dataset) p.dataset.peUuid = m[1]; return m[1]; } return null; }
+    function getNumericPostId(p) { if (!p) return null; if (p.dataset && p.dataset.peNumericId) return p.dataset.peNumericId; const d = p.getAttribute && p.getAttribute('data-id'); if (d && RE.NUMERIC_ID_6.test(d)) { if (p.dataset) p.dataset.peNumericId = d; return d; } let el = p; for (let i = 0; i < 6; i++) { if (el.id && RE.NUMERIC_ID_6.test(el.id)) { if (p.dataset) p.dataset.peNumericId = el.id; return el.id; } el = el.parentElement; if (!el) break; } const uuid = getPostUUID(p); if (uuid && STATE.uuidToIdMap.has(uuid)) { const n = STATE.uuidToIdMap.get(uuid); if (p.dataset) p.dataset.peNumericId = n; return n; } if (STATE.isPostPage && STATE.currentPostNumericId) { if (p.dataset) p.dataset.peNumericId = STATE.currentPostNumericId; return STATE.currentPostNumericId; } return null; }
+    // Comment-count hover used to require a /p/ anchor whose own text started
+    // with "N comment". Profile cards often put that count in a plain node, and
+    // /u/<name>/comments rows are .comment rather than .post. Keep the feed
+    // trigger (a short "N comments" label) and resolve the post from the card.
+    function isCommentCountLabel(text) {
+        const t = String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (!t || t.length > 48) return false;
+        return RE.COMMENT_TEXT.test(t) || /(?:^|[^\w])\d+\s*comments?\b/.test(t);
+    }
+    function commentHoverContainer(t) {
+        if (!t || typeof t.closest !== 'function') return null;
+        return t.closest('.post') || t.closest('.comment, .thing');
+    }
+    function postPermalinkFrom(el) {
+        if (!el) return '';
+        if (el.getAttribute) {
+            const own = el.getAttribute('href') || '';
+            if (own.includes('/p/')) return own;
+        }
+        if (!el.querySelector) return '';
+        const a = el.querySelector('a.comments[href*="/p/"], a[href*="/p/"]');
+        return a ? (a.getAttribute('href') || '') : '';
+    }
+    function uuidFromPostHref(href) {
+        const m = String(href || '').match(RE.UUID_LINK);
+        return m ? m[1] : '';
+    }
     // v1.1.2: the modern scored.co UI (patriots.win) has NO <time datetime> and
     // renders "1 week ago" / "2 months ago" past ~6 days — the old regex didn't
     // know week/month/year, so week-old+ posts parsed as age 0 and NEVER hid
@@ -592,7 +969,7 @@
         return rel2 != null ? rel2 : 0;
     }
     // Use getAttribute('class') not .className — SVG elements have className as SVGAnimatedString object which crashes .toLowerCase()
-    function findVoteButton(p, dir) { const c = p.querySelector('.vote, .voting, .score') || p; for (const b of c.querySelectorAll('a[data-direction], button, [class*="vote"]')) { const dd = b.getAttribute('data-direction'); if (dd === dir) return b; const cls = (b.getAttribute('class') || '').toLowerCase(); if (cls.includes('count') || cls.includes('score')) continue; if (dir === 'up' && cls.includes('up') && !cls.includes('down')) return b; if (dir === 'down' && cls.includes('down') && !cls.includes('up')) return b; } return null; }
+    function findVoteButton(p, dir) { if (!p || !p.querySelector) return null; const c = p.querySelector('.vote, .voting, .score') || p; if (!c || !c.querySelectorAll) return null; for (const b of c.querySelectorAll('a[data-direction], button, [class*="vote"]')) { const dd = b.getAttribute('data-direction'); if (dd === dir) return b; const cls = (b.getAttribute('class') || '').toLowerCase(); if (cls.includes('count') || cls.includes('score')) continue; if (dir === 'up' && cls.includes('up') && !cls.includes('down')) return b; if (dir === 'down' && cls.includes('down') && !cls.includes('up')) return b; } return null; }
 
     // getPostExternalUrl — FIXED 2026-07-14: the site source code reveals the
     // external URL is on <div class="preview-parent" href="..."> and <div class="flLuNk"
@@ -671,7 +1048,7 @@
     }
 
     function getPostTitle(p) { const t = p.querySelector('.title, [class*="title"]'); return t ? (t.textContent || '').trim().toLowerCase() : ''; }
-    function getPostAuthor(p) { const da = p.getAttribute('data-author'); if (da) return da.toLowerCase(); const l = p.querySelector('a[href^="/u/"]'); if (!l) return ''; const m = l.getAttribute('href').match(RE.USER_LINK); return m ? m[1].toLowerCase() : ''; }
+    function getPostAuthor(p) { if (!p) return ''; const da = p.getAttribute && p.getAttribute('data-author'); if (da) return da.toLowerCase(); const l = p.querySelector && p.querySelector('a[href^="/u/"]'); if (!l) return ''; const href = l.getAttribute && l.getAttribute('href'); if (!href) return ''; const m = href.match(RE.USER_LINK); return m ? m[1].toLowerCase() : ''; }
     function getPostScore(p) { const s = p.querySelector('.vote .count, .score .count, .score-display, [class*="score"]'); if (!s) return 0; const t = (s.textContent || '').trim().toLowerCase().replace(/,/g, ''); if (t.endsWith('k')) return Math.round(parseFloat(t) * 1000) || 0; if (t.endsWith('m')) return Math.round(parseFloat(t) * 1000000) || 0; const v = parseFloat(t); return isNaN(v) ? 0 : v; }
     function isSticky(p) { if (!p) return false; if (p.getAttribute('data-stickied') === 'true' || p.classList.contains('stickied')) return true; if (p.querySelector('.stickied, .sticky, [class*="sticky"], [class*="pinned"]')) return true; const m = p.querySelector('.meta, .details, .tagline'); return m && (m.textContent || '').includes('Stickied'); }
     function getVisiblePosts() { return [...document.querySelectorAll('.post:not(.pe-hidden)')].sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top); }
@@ -685,7 +1062,7 @@
     // on-demand network fallback fully cover correctness on their own. Left in
     // place as harmless dead code rather than removed, since it costs nothing.
     function interceptNetworkForIds() { const orig = XMLHttpRequest.prototype.send; XMLHttpRequest.prototype.send = function(...a) { this.addEventListener('load', function() { try { if (this.responseText?.startsWith('{')) { const d = JSON.parse(this.responseText); if (d.posts && Array.isArray(d.posts)) d.posts.forEach(p => { if (p.uuid && p.id) setUuidId(p.uuid, String(p.id)); }); if (d.post?.uuid && d.post?.id) { setUuidId(d.post.uuid, String(d.post.id)); if (STATE.isPostPage && d.post.uuid === STATE.currentPostUuid) STATE.currentPostNumericId = String(d.post.id); } } } catch {} }); return orig.apply(this, a); }; }
-    async function fetchNumericIdForUuid(uuid) { if (STATE.uuidToIdMap.has(uuid)) return STATE.uuidToIdMap.get(uuid); return dedupedFetch('uuid:' + uuid, () => new Promise(r => { GM_xmlhttpRequest({ method: 'GET', url: SITE.postUrl(uuid), timeout: NET.PAGE_FETCH_TIMEOUT, onload: (res) => { const m1 = res.responseText.match(RE.JSON_ID); if (m1) { setUuidId(uuid, m1[1]); r(m1[1]); return; } const m2 = res.responseText.match(RE.DATA_ID); if (m2) { setUuidId(uuid, m2[1]); r(m2[1]); return; } r(null); }, onerror: () => r(null), ontimeout: () => r(null) }); })); }
+    async function fetchNumericIdForUuid(uuid) { if (STATE.uuidToIdMap.has(uuid)) return STATE.uuidToIdMap.get(uuid); return dedupedFetch('uuid:' + uuid, () => new Promise(r => { GM_xmlhttpRequest({ method: 'GET', url: SITE.postUrl(uuid), timeout: NET.PAGE_FETCH_TIMEOUT, onload: (res) => { try { const text = res && res.responseText != null ? String(res.responseText) : ''; const m1 = text.match(RE.JSON_ID); if (m1) { setUuidId(uuid, m1[1]); r(m1[1]); return; } const m2 = text.match(RE.DATA_ID); if (m2) { setUuidId(uuid, m2[1]); r(m2[1]); return; } r(null); } catch { r(null); } }, onerror: () => r(null), ontimeout: () => r(null) }); })); }
     function getHiResUrl(s) { return s?.includes('media.scored.co') ? s.replace(RE.MEDIA_PATH, '/post/') : s; }
     function isImgUrl(u) { return u ? (RE.IMG_EXT.test(u) || u.includes('media.scored.co')) : false; }
     function extractTweetId(u) { const m = u.match(RE.TWEET_URL); return m ? m[1] : null; }
@@ -812,20 +1189,46 @@
     // media.scored.co rewrite 404s (no hi-res variant was ever generated for
     // that upload, a real observed failure mode), retry the original raw src
     // before giving up. HOVER.show() below reads back the actually-working URL.
+    const PRELOAD_NEG_TTL_MS = 15000;
+    function cachedPreload(url) {
+        const cached = STATE.prefetchedImages.get(url);
+        if (!cached) return null;
+        if (cached.loaded) return cached;
+        if (cached.timedOut) return null; // timeout is not a permanent miss
+        if (cached.ts && (Date.now() - cached.ts) >= PRELOAD_NEG_TTL_MS) {
+            STATE.prefetchedImages.delete(url);
+            return null;
+        }
+        return cached;
+    }
     function preloadImage(url, fallbackUrl) {
-        if (STATE.prefetchedImages.has(url)) return Promise.resolve(STATE.prefetchedImages.get(url));
+        const hit = cachedPreload(url);
+        if (hit) return Promise.resolve(hit);
         return new Promise(r => {
+            let settled = false;
+            const remember = (d) => {
+                STATE.prefetchedImages.set(url, d);
+                if (d && d.loaded) lruTrim(STATE.prefetchedImages, CACHE_LIMITS.images);
+            };
+            const finish = (d) => {
+                if (d && d.loaded) remember(d); // late success always overwrites
+                else if (d && !d.timedOut) remember({ ...d, ts: Date.now() });
+                if (settled) return;
+                settled = true; clearTimeout(timer); r(d);
+            };
+            const preloadWait = (typeof window !== 'undefined' && Number(window.__PE_PRELOAD_TIMEOUT_MS) > 0) ? Number(window.__PE_PRELOAD_TIMEOUT_MS) : NET.OG_TIMEOUT;
+            const timer = setTimeout(() => finish({ loaded: false, timedOut: true }), preloadWait);
             const img = new Image();
-            img.onload = () => { const d = { loaded: true, w: img.naturalWidth, h: img.naturalHeight, src: url }; STATE.prefetchedImages.set(url, d); lruTrim(STATE.prefetchedImages, CACHE_LIMITS.images); r(d); };
+            img.onload = () => finish({ loaded: true, w: img.naturalWidth, h: img.naturalHeight, src: url });
             img.onerror = () => {
                 if (fallbackUrl && fallbackUrl !== url) {
                     const img2 = new Image();
-                    img2.onload = () => { const d = { loaded: true, w: img2.naturalWidth, h: img2.naturalHeight, src: fallbackUrl }; STATE.prefetchedImages.set(url, d); lruTrim(STATE.prefetchedImages, CACHE_LIMITS.images); r(d); };
-                    img2.onerror = () => { STATE.prefetchedImages.set(url, { loaded: false }); r({ loaded: false }); };
+                    img2.onload = () => finish({ loaded: true, w: img2.naturalWidth, h: img2.naturalHeight, src: fallbackUrl });
+                    img2.onerror = () => finish({ loaded: false });
                     img2.src = fallbackUrl;
                     return;
                 }
-                STATE.prefetchedImages.set(url, { loaded: false }); r({ loaded: false });
+                finish({ loaded: false });
             };
             img.src = url;
         });
@@ -838,7 +1241,7 @@
     const HOVER_MARGIN = 50;
 
     const HOVER = {
-        box: null, currentKey: null, _showTimer: null, _hideTimer: null, _pendingTarget: null, _pendingEvent: null, _anchorEl: null,
+        box: null, currentKey: null, _showTimer: null, _hideTimer: null, _wipeTimer: null, _pendingTarget: null, _pendingEvent: null, _anchorEl: null, _gen: 0,
         // Load-integrity: while _loadingKey is set, hide() only records intent
         // (_wantHide) and must NOT null currentKey. Post-fetch re-show depends on
         // currentKey surviving the await. v1.1.0 lost it to 450ms grace; v1.1.1
@@ -847,11 +1250,11 @@
         bindDocument() {
             if (this._docBound) return;
             this._docBound = true;
-            document.addEventListener('mouseover', e => this._onOver(e));
+            document.addEventListener('mouseover', this._hOver = e => this._onOver(e));
             // v1.1.7: global pointer position — powers the pin-abandon rule
             // (Commander directive: a zoom box MUST die when the mouse moves away).
-            document.addEventListener('mousemove', e => { STATE._mx = e.clientX; STATE._my = e.clientY; }, { passive: true });
-            document.addEventListener('mouseout', e => {
+            document.addEventListener('mousemove', this._hMove = e => { STATE._mx = e.clientX; STATE._my = e.clientY; STATE._mAt = Date.now(); this._pointerLeftWindow = false; }, { passive: true });
+            document.addEventListener('mouseout', this._hOut = e => {
                 if (STATE.hoverPinned) return;
                 const rt = e.relatedTarget;
                 if (rt && rt.closest && rt.closest('#pe-hover-box')) { clearTimeout(this._hideTimer); return; }
@@ -861,6 +1264,12 @@
                     if (this._pointerOverBox) return;
                     this.hide();
                 }, 1500);
+            });
+            // Pointer left the window: relatedTarget is null. Idle mousemove
+            // silence is NOT "gone" — a resting pointer on a pinned box must
+            // never dismiss it.
+            document.addEventListener('mouseleave', this._hLeave = e => {
+                if (e && e.relatedTarget == null) this._pointerLeftWindow = true;
             });
         },
         init() {
@@ -922,6 +1331,7 @@
                 try {
                     if (location.pathname !== lastPath) {
                         lastPath = location.pathname;
+                        try { syncPathnameIfChanged(); } catch {}
                         if (this.box && this.box.classList.contains('pe-visible')) this.hide(true);
                         return;
                     }
@@ -930,29 +1340,34 @@
                     // pointer is in or near it (>150px away, continuously, for
                     // >3.5s = abandoned → unpin + dismiss). Covers tweet
                     // auto-pin, accidental clicks and SPACE.
+                    const boxHovered = !!(this.box && this.box.matches && this.box.matches(':hover'));
+                    if (this._userPinned || STATE.hoverPinned) {
+                        if (this._pointerOverBox || boxHovered) { this._pinAbandonSince = null; return; }
+                    }
                     if (STATE.hoverPinned && this.box) {
                         const mx = STATE._mx, my = STATE._my;
-                        // NOTE: _pointerOverBox deliberately NOT consulted — it can latch
-                        // stale; the 150px distance already covers on/near-box.
-                        if (typeof mx === 'number') {
+                        let far = !!this._pointerLeftWindow;
+                        if (!far && typeof mx === 'number') {
                             const r = this.box.getBoundingClientRect();
                             const dx = Math.max(r.left - mx, 0, mx - r.right);
                             const dy = Math.max(r.top - my, 0, my - r.bottom);
-                            if (Math.hypot(dx, dy) > 150) {
-                                if (!this._pinAbandonSince) this._pinAbandonSince = Date.now();
-                                else if (Date.now() - this._pinAbandonSince > 3500) {
-                                    if (CONFIG.debugMode) console.log('[PE] pin-abandon: dismissing pinned box');
-                                    STATE.hoverPinned = false; this._userPinned = false;
-                                    this.box.classList.remove('pe-pinned');
-                                    this._pinAbandonSince = null;
-                                    this.hide(true);
-                                    return;
-                                }
-                            } else this._pinAbandonSince = null;
+                            far = Math.hypot(dx, dy) > 150;
                         }
+                        if (far) {
+                            if (!this._pinAbandonSince) this._pinAbandonSince = Date.now();
+                            else if (Date.now() - this._pinAbandonSince > 3500) {
+                                if (this._pointerOverBox || boxHovered) { this._pinAbandonSince = null; return; }
+                                if (CONFIG.debugMode) console.log('[PE] pin-abandon: dismissing pinned box');
+                                STATE.hoverPinned = false; this._userPinned = false;
+                                this.box.classList.remove('pe-pinned');
+                                this._pinAbandonSince = null;
+                                this.hide(true);
+                                return;
+                            }
+                        } else this._pinAbandonSince = null;
                     }
                     if (STATE.hoverPinned) return;
-                    if (this._pointerOverBox) return;
+                    if (this._pointerOverBox || boxHovered) return;
                     if (STATE.currentVideo && !STATE.currentVideo.isConnected) STATE.currentVideo = null; // dead video ref was freeze-locking hide
                     if (STATE.currentVideo && !STATE.currentVideo.paused) return;   // genuinely watching: keep
                     if (this._loadingKey && this._pointerStillEngaged()) return;
@@ -968,20 +1383,27 @@
             this.init();
         },
         async _onOver(e) {
+            if (!e || !e.target) return;
+            const gen = ++this._gen;
             // v1.1.7: mouseover fires on every element change — a second, more
             // reliable pointer-position source for the pin-abandon rule (mousemove
             // alone can stall when the renderer drops single events).
-            STATE._mx = e.clientX; STATE._my = e.clientY;
+            STATE._mx = e.clientX; STATE._my = e.clientY; STATE._mAt = Date.now();
             if (!CONFIG.hoverZoom || STATE.hoverPinned) return;
             this.ensureBox();
             // Ignore mouseovers inside the box so vote/video/scroll don't re-arm hide.
-            if (this.box && this.box.contains(e.target)) { clearTimeout(this._hideTimer); this._wantHide = false; return; }
-            clearTimeout(this._hideTimer);
-            this._wantHide = false;
-            STATE.lastHovered.unshift({ ts: Date.now(), tag: e.target.tagName, classes: e.target.className?.substring?.(0,80)||'' });
+            if (this.box && this.box.contains(e.target)) { clearTimeout(this._hideTimer); this._wantHide = false; this._pointerOverBox = true; return; }
+            this._pointerOverBox = false;
+            STATE.lastHovered.unshift({ ts: Date.now(), tag: e.target.tagName, classes: (typeof e.target.className === 'string' ? e.target.className.substring(0,80) : '') });
             if (STATE.lastHovered.length > 2) STATE.lastHovered.pop();
             const target = await this.resolveTarget(e.target);
-            if (!target) { clearTimeout(this._showTimer); if (this.currentKey) this._hideTimer = setTimeout(() => this.hide(), 1500); return; }
+            if (gen !== this._gen) return; // stale completion — a newer hover owns the box
+            if (!target) { if (this.currentKey) { clearTimeout(this._hideTimer); this._hideTimer = setTimeout(() => this.hide(), 1500); } return; }
+            // Only a real hover anchor (or the box) cancels a pending leave-hide.
+            // 1.1.8 cleared the hide timer on EVERY document mouseover, so a moving
+            // pointer kept a left-behind zoom alive indefinitely.
+            clearTimeout(this._hideTimer);
+            this._wantHide = false;
             if (target.key === this.currentKey) return;
             this._pendingTarget = target; this._pendingEvent = e;
             this._anchorEl = e.target.closest('img') || e.target.closest('[href]') || e.target;
@@ -1015,6 +1437,7 @@
                 return;
             }
             clearTimeout(this._showTimer);
+            clearTimeout(this._wipeTimer); this._wipeTimer = null;
             this._pendingTarget = null;
             this._anchorEl = null;
             this._wantHide = false;
@@ -1025,11 +1448,15 @@
             if (box) {
                 box.classList.remove('pe-visible', 'pe-pinned');
                 box.classList.add('pe-hiding');
-                setTimeout(() => {
-                    if (box === this.box || !document.body.contains(box)) {
-                        box.classList.remove('pe-hiding');
-                        box.innerHTML = '';
-                    }
+                // Own the delayed wipe so a quick re-show can cancel it. The 1.1.8
+                // anonymous timer kept firing after re-show and blanked new content.
+                const wb = box;
+                this._wipeTimer = setTimeout(() => {
+                    this._wipeTimer = null;
+                    if (wb !== this.box) return;
+                    if (wb.classList.contains('pe-visible')) return;
+                    wb.classList.remove('pe-hiding');
+                    wb.innerHTML = '';
                 }, 400);
             }
             this.currentKey = null;
@@ -1050,6 +1477,7 @@
             this.show(target, e);
         },
         async resolveTarget(t) {
+            if (!t || typeof t.closest !== 'function') return null;
             const postEl = t.closest('.post'); if (postEl) STATE.hoveredPostEl = postEl;
             const link = t.closest('[href]'); const src = t.getAttribute?.('src');
             // COMMANDER DIRECTIVE 2026-07-22: hover-zoom fires ONLY on post
@@ -1065,7 +1493,18 @@
             // _isCommentLink gate carve-out), and username links move before the
             // gate too — yielding to GAW ModTools when it is present (both
             // extensions otherwise stack a card on the same /u/ anchor).
-            if (link) { const lt = (t.textContent||'').trim().toLowerCase(); const ft = (link.textContent||'').trim().toLowerCase(); const h = link.getAttribute('href')||''; if ((RE.COMMENT_TEXT.test(lt) || RE.COMMENT_TEXT.test(ft)) && h.includes('/p/')) { let nid = postEl ? getNumericPostId(postEl) : null; if (!nid) { const um = h.match(/\/p\/([a-zA-Z0-9]+)/); if (um) nid = STATE.uuidToIdMap.get(um[1]) || await fetchNumericIdForUuid(um[1]); } if (nid) return { type: TT.COMMENTS, numericId: nid, key: 'comments:' + nid }; } }
+            const commentLabel = isCommentCountLabel(t.textContent || '') || (link && isCommentCountLabel(link.textContent || ''));
+            if (commentLabel) {
+                const container = postEl || commentHoverContainer(t);
+                if (container && container.classList && container.classList.contains('post')) STATE.hoveredPostEl = container;
+                let nid = (container && container.classList && container.classList.contains('post')) ? getNumericPostId(container) : null;
+                const href = (link && (link.getAttribute('href') || '')) || postPermalinkFrom(container) || '';
+                if (!nid) {
+                    const uuid = uuidFromPostHref(href);
+                    if (uuid) nid = STATE.uuidToIdMap.get(uuid) || await fetchNumericIdForUuid(uuid);
+                }
+                if (nid) return { type: TT.COMMENTS, numericId: nid, key: 'comments:' + nid };
+            }
             const _modtoolsPresent = !!(document.getElementById('gam-tooltip') || window.__GAM_MT_LOADED);
             if (link) {
                 const h = link.getAttribute('href')||'';
@@ -1154,17 +1593,20 @@
             }
             return null;
         },
-        positionToAnchor() { if (!this._anchorEl) return; const ar = this._anchorEl.getBoundingClientRect(); const bw = this.box.offsetWidth||400; const bh = this.box.offsetHeight||300; const ww = window.innerWidth; const wh = window.innerHeight; const M = HOVER_MARGIN; let x = ar.right + 15; if (x + bw + M > ww) x = ar.left - bw - 15; x = Math.max(M, Math.min(x, ww - bw - M)); let y = Math.max(M, Math.min(ar.top, wh - bh - M)); if (bh > wh - M*2) y = M; this.box.style.left = x + 'px'; this.box.style.top = y + 'px'; },
-        reveal() { this.box.style.visibility = 'hidden'; this.box.style.left = '0'; this.box.style.top = '0'; requestAnimationFrame(() => { this.positionToAnchor(); this.box.style.visibility = 'visible'; this.box.classList.add('pe-visible'); setTimeout(() => this.positionToAnchor(), 50); setTimeout(() => this.positionToAnchor(), 150); setTimeout(() => this.positionToAnchor(), 300); }); },
+        positionToAnchor() { if (!this._anchorEl || !this.box) return; const ar = this._anchorEl.getBoundingClientRect(); const bw = this.box.offsetWidth||400; const bh = this.box.offsetHeight||300; const ww = window.innerWidth; const wh = window.innerHeight; const M = HOVER_MARGIN; let x = ar.right + 15; if (x + bw + M > ww) x = ar.left - bw - 15; x = Math.max(M, Math.min(x, ww - bw - M)); let y = Math.max(M, Math.min(ar.top, wh - bh - M)); if (bh > wh - M*2) y = M; this.box.style.left = x + 'px'; this.box.style.top = y + 'px'; },
+        reveal() { if (!this.box) return; this.box.style.visibility = 'hidden'; this.box.style.left = '0'; this.box.style.top = '0'; requestAnimationFrame(() => { if (!this.box) return; this.positionToAnchor(); this.box.style.visibility = 'visible'; this.box.classList.add('pe-visible'); setTimeout(() => this.positionToAnchor(), 50); setTimeout(() => this.positionToAnchor(), 150); setTimeout(() => this.positionToAnchor(), 300); }); },
         async show(target, e) {
+            if (!target || !target.key) return;
             this.ensureBox();
             const box = this.box, key = target.key;
+            if (!box) return;
             clearTimeout(this._hideTimer);
+            clearTimeout(this._wipeTimer); this._wipeTimer = null;
             STATE.currentVideo = null; STATE.hoverPinned = false; this._userPinned = false;
             box.innerHTML = ''; box.classList.remove('pe-visible', 'pe-hiding', 'pe-pinned');
             const actionBar = `<div class="pe-hover-actions"><button class="pe-hover-action pe-hvote-up" data-action="voteup">▲</button><button class="pe-hover-action pe-hvote-dn" data-action="votedown">▼</button><span class="pe-hover-sep"></span><button class="pe-hover-action" data-action="read">•</button><button class="pe-hover-action" data-action="copy">📋</button><button class="pe-hover-action" data-action="open">↗</button></div>`;
             if (target.type === TT.IMG) {
-                const c = STATE.prefetchedImages.get(target.url);
+                const c = cachedPreload(target.url);
                 if (c?.loaded) {
                     if (c.w < 200) return;
                     const mw = Math.min(c.w, window.innerWidth-HOVER_MARGIN*2-20);
@@ -1256,8 +1698,8 @@
     // SEEN OBSERVER
     // =========================================================================
     let _seenObserver = null; const _seenTimers = new Map();
-    function initSeenObserver() { if (_seenObserver) return; _seenObserver = new IntersectionObserver(entries => { for (const e of entries) { const p = e.target; const uuid = getPostUUID(p); if (!uuid) continue; if (e.isIntersecting) { if (!_seenTimers.has(uuid)) _seenTimers.set(uuid, setTimeout(() => { STATE.seenIDs.add(uuid); p.classList.add('pe-seen'); _seenObserver.unobserve(p); _seenTimers.delete(uuid); }, 1000)); } else { const t = _seenTimers.get(uuid); if (t) { clearTimeout(t); _seenTimers.delete(uuid); } } } }, { threshold: 0.5 }); }
-    function observePostForSeen(p) { if (!_seenObserver) return; const u = getPostUUID(p); if (!u || STATE.seenIDs.has(u)) return; _seenObserver.observe(p); }
+    function initSeenObserver() { if (_seenObserver) return; _seenObserver = new IntersectionObserver(entries => { for (const e of entries) { try { const p = e && e.target; if (!p) continue; const uuid = getPostUUID(p); if (!uuid) { try { _seenObserver.unobserve(p); } catch {} continue; } if (e.isIntersecting) { if (!_seenTimers.has(uuid)) _seenTimers.set(uuid, setTimeout(() => { STATE.seenIDs.add(uuid); try { p.classList.add('pe-seen'); } catch {} try { _seenObserver.unobserve(p); } catch {} _seenTimers.delete(uuid); }, 1000)); } else { const t = _seenTimers.get(uuid); if (t) { clearTimeout(t); _seenTimers.delete(uuid); } } } catch {} } }, { threshold: 0.5 }); }
+    function observePostForSeen(p) { if (!_seenObserver || !p) return; const u = getPostUUID(p); if (!u || STATE.seenIDs.has(u)) return; try { _seenObserver.observe(p); } catch {} }
 
     // =========================================================================
     // FEED SCANNER
@@ -1340,26 +1782,29 @@
         // v1.1.3: pathname is read LIVE on every call (scored.co is an SPA —
         // STATE.isUserPage/isPostPage are load-time constants and go stale on
         // client-side nav, re-arming the filters mid-session).
-        const _pn = window.location.pathname;
-        const isSearchPage = /^\/search(\/|$)/i.test(_pn);
-        if (isSearchPage || /^\/u\//i.test(_pn) || _pn.includes('/p/')) { p.classList.remove('pe-hidden'); return false; }
+        if (!p || !p.classList) return false;
+        if (isFilterExemptPath(window.location.pathname)) { p.classList.remove('pe-hidden'); return false; }
         if (isSticky(p)) { p.classList.remove('pe-hidden'); return false; }
         const ub = findVoteButton(p, 'up'), db = findVoteButton(p, 'down');
         // v1.1.4: native-arrow upvotes get the same VOTE_GRACE_MS protection as hotkey
-        // votes. pe-vote-base records upvote state at FIRST observation of this DOM node:
+        // votes. pe-vote-base records upvote state at FIRST observation of vote controls:
         // 'pre' = already upvoted when first seen (previous session → ts 0, may hide);
-        // 'none' = un-voted earlier this page load, so .active now means the user just
-        // clicked the site's own arrow → stamp Date.now() so the grace period applies.
-        const _nativeUpFresh = p.dataset.peVoteBase === 'none';
-        if (p.dataset.peVoteBase === undefined) p.dataset.peVoteBase = (ub?.classList.contains('active') || p.querySelector('.vote[data-vote]')?.getAttribute('data-vote') === 'up') ? 'pre' : 'none';
-        const _domUpTs = () => (_nativeUpFresh ? Date.now() : 0);
+        // 'none' = un-voted earlier this page load.
+        // Fresh grace is granted only when THIS session recorded a native click
+        // (NATIVE_UP_CLICKS) or a hotkey/hover vote stamped upvoteTimestamps.
+        // Late-hydrating .active without a click is treated as previous-session.
+        const voteUiReady = !!(ub || db || (p.querySelector && p.querySelector('.vote[data-vote], .vote, .voting')));
+        const alreadyUp = !!(ub?.classList.contains('active') || p.querySelector('.vote[data-vote]')?.getAttribute('data-vote') === 'up');
+        if (p.dataset && p.dataset.peVoteBase === undefined && voteUiReady) p.dataset.peVoteBase = alreadyUp ? 'pre' : 'none';
+        const nativeClicked = NATIVE_UP_CLICKS.has(uuid);
+        const _domUpTs = () => (nativeClicked ? Date.now() : 0);
         if (ub?.classList.contains('active')) { if (!STATE.upvotedIDs.has(uuid)) { STATE.upvotedIDs.add(uuid); if (!STATE.upvoteTimestamps.has(uuid)) STATE.upvoteTimestamps.set(uuid, _domUpTs()); } }
-        const vc = p.querySelector('.vote[data-vote]');
+        const vc = p.querySelector && p.querySelector('.vote[data-vote]');
         if (vc) { const dv = vc.getAttribute('data-vote'); if (dv === 'up' && !STATE.upvotedIDs.has(uuid)) { STATE.upvotedIDs.add(uuid); if (!STATE.upvoteTimestamps.has(uuid)) STATE.upvoteTimestamps.set(uuid, _domUpTs()); } if (dv === 'down') STATE.downvotedIDs.add(uuid); }
         if (db?.classList.contains('active')) STATE.downvotedIDs.add(uuid);
         let hide = false; const age = getPostAge(p);
         if (CONFIG.maxHours > 0 && age > CONFIG.maxHours) hide = true;
-        else if (CONFIG.hideUpvoted && STATE.upvotedIDs.has(uuid)) { const ts = STATE.upvoteTimestamps.get(uuid); if (!ts || now - ts >= VOTE_GRACE_MS) hide = true; }
+        else if (CONFIG.hideUpvoted && STATE.upvotedIDs.has(uuid)) { const ts = STATE.upvoteTimestamps.get(uuid); if (!upvoteStillInGrace(ts, now, VOTE_GRACE_MS)) hide = true; }
         else if (CONFIG.hideDownvoted && STATE.downvotedIDs.has(uuid)) hide = true;
         else if (STATE.readIDs.has(uuid)) { const rts = STATE.readTimestamps.get(uuid); if (rts && (now - rts) < READ_HIDE_TTL_MS) hide = true; else if (!rts) hide = true; }
         if (!hide && CONFIG.keywords.length > 0) { const ct = p.dataset.peTitle || getPostTitle(p); if (!CONFIG.keywords.some(kw => ct.includes(kw.toLowerCase()))) hide = true; }
@@ -1369,7 +1814,7 @@
         if (CONFIG.enabled && hide) { p.classList.add('pe-hidden'); return true; } else { p.classList.remove('pe-hidden'); return false; }
     }
 
-    function _doScanFeed(full) { if (!STATE.isHydrated) return; const t0 = performance.now(); const posts = document.querySelectorAll('.post'); const now = Date.now(); let vis = 0, hid = 0, nc = 0; const doFull = full || STATE.filterDirty; STATE.filterDirty = false; posts.forEach(p => { const u = getPostUUID(p); if (!u) return; if (!p.dataset.peTweaked) { p.dataset.peTweaked = '1'; _decoratePost(p, u); nc++; if (_filterPost(p, u, now)) hid++; else vis++; } else if (doFull) { if (_filterPost(p, u, now)) hid++; else vis++; } else { if (p.classList.contains('pe-hidden')) hid++; else vis++; } });
+    function _doScanFeed(full) { if (!STATE.isHydrated) return; try { syncPathnameIfChanged(); } catch {} const t0 = performance.now(); const posts = document.querySelectorAll('.post'); const now = Date.now(); let vis = 0, hid = 0, nc = 0; const doFull = full || STATE.filterDirty; STATE.filterDirty = false; posts.forEach(p => { try { const u = getPostUUID(p); if (!u) return; if (!p.dataset.peTweaked) { p.dataset.peTweaked = '1'; _decoratePost(p, u); nc++; if (_filterPost(p, u, now)) hid++; else vis++; } else if (doFull) { if (_filterPost(p, u, now)) hid++; else vis++; } else { if (p.classList.contains('pe-hidden')) hid++; else vis++; } } catch (e) { if (CONFIG.debugMode) console.log('[PE] scan post failed', e && e.message); } });
         STATE.visibleCount = vis; STATE.hiddenCount = hid; STATE.visiblePosts = getVisiblePosts(); _lastScanMs = Math.round((performance.now()-t0)*100)/100; STATE.scanStats = { total: posts.length, newPosts: nc, filtered: doFull ? posts.length : nc, decorated: nc, lastMs: _lastScanMs }; updateStatusBar(); saveState(); }
 
     // =========================================================================
@@ -1381,6 +1826,10 @@
         const btn = findVoteButton(postEl, direction);
         if (!btn) { showSnack('Vote button not found', 'error'); return; }
         const uuid = getPostUUID(postEl);
+        const voteKey = String(uuid || '') + ':' + direction;
+        const voteNow = Date.now();
+        if (voteKey === _lastVoteKey && voteNow - _lastVoteAt < 400) return;
+        _lastVoteKey = voteKey; _lastVoteAt = voteNow;
         const result = executeClick(btn);
         STATE.voteLog.push({ ts: Date.now(), dir: direction, uuid, success: result.success, method: result.method || result.reason });
         if (STATE.voteLog.length > 20) STATE.voteLog.shift();
@@ -1397,10 +1846,12 @@
                 STATE.upvotedIDs.add(uuid);
                 STATE.upvoteTimestamps.set(uuid, Date.now());
                 STATE.downvotedIDs.delete(uuid);
+                NATIVE_UP_CLICKS.add(uuid);
             } else {
                 STATE.downvotedIDs.add(uuid);
                 STATE.upvotedIDs.delete(uuid);
                 STATE.upvoteTimestamps.delete(uuid);
+                NATIVE_UP_CLICKS.delete(uuid);
             }
         }
 
@@ -1424,7 +1875,7 @@
     // EXPORT/IMPORT, HELP, DEBUG, KEYBOARD, STATUS BAR, SETTINGS
     // =========================================================================
     function exportConfig() { const d = { _pe_export: true, _version: VERSION, _site: SITE.siteKey, _timestamp: new Date().toISOString(), config: CONFIG, upvoted: [...STATE.upvotedIDs], downvoted: [...STATE.downvotedIDs], upvoteTimestamps: [...STATE.upvoteTimestamps], read: [...STATE.readIDs], readTimestamps: [...STATE.readTimestamps] }; const b = new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' }); const u = URL.createObjectURL(b); const a = document.createElement('a'); a.href = u; a.download = `pe_${SITE.siteKey}_${new Date().toISOString().slice(0,10)}.json`; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(u); showSnack('Exported!', 'success'); }
-    function importConfig() { const i = document.createElement('input'); i.type = 'file'; i.accept = '.json'; i.onchange = e => { const f = e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = ev => { try { const d = JSON.parse(ev.target.result); if (!d._pe_export) { showSnack('Not PE', 'error'); return; } if (d.config) CONFIG = { ...DEFAULT_CONFIG, ...d.config }; if (d.upvoted) d.upvoted.forEach(id => STATE.upvotedIDs.add(id)); if (d.downvoted) d.downvoted.forEach(id => STATE.downvotedIDs.add(id)); if (d.read) d.read.forEach(id => STATE.readIDs.add(id)); saveState(); document.querySelectorAll('.post[data-pe-tweaked]').forEach(p => delete p.dataset.peTweaked); scheduleFullRescan(); showSnack(`Imported ${d._version}`, 'success'); } catch { showSnack('Import failed', 'error'); } }; r.readAsText(f); }; i.click(); }
+    function importConfig() { const i = document.createElement('input'); i.type = 'file'; i.accept = '.json'; i.onchange = e => { const f = e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = ev => { try { const d = JSON.parse(ev.target.result); if (!d || !d._pe_export) { showSnack('Not PE', 'error'); return; } if (d.config) CONFIG = sanitizeConfig(d.config); coerceIdSet(d.upvoted).forEach(id => STATE.upvotedIDs.add(id)); coerceIdSet(d.downvoted).forEach(id => STATE.downvotedIDs.add(id)); coerceIdSet(d.read).forEach(id => STATE.readIDs.add(id)); coerceTimestampMap(d.upvoteTimestamps).forEach((ts, id) => STATE.upvoteTimestamps.set(id, ts)); coerceTimestampMap(d.readTimestamps).forEach((ts, id) => STATE.readTimestamps.set(id, ts)); saveState(); document.querySelectorAll('.post[data-pe-tweaked]').forEach(p => delete p.dataset.peTweaked); scheduleFullRescan(); showSnack(`Imported ${d._version || ''}`.trim(), 'success'); } catch { showSnack('Import failed', 'error'); } }; r.readAsText(f); }; i.click(); }
 
     function toggleHelpOverlay() { const ex = document.getElementById('pe-help-overlay'); if (ex) { ex.remove(); document.getElementById('pe-help-backdrop')?.remove(); STATE.helpOverlayOpen = false; return; } STATE.helpOverlayOpen = true; const bd = document.createElement('div'); bd.id = 'pe-help-backdrop'; bd.onclick = toggleHelpOverlay; document.body.appendChild(bd); const o = document.createElement('div'); o.id = 'pe-help-overlay'; const sn = SITE.isGAW ? 'GAW' : 'PDW'; o.innerHTML = `<div class="pe-help-header"><span>${SCRIPT_NAME} ${VERSION} [${sn}]</span><button class="pe-help-close-btn">&times;</button></div><div class="pe-help-body"><div class="pe-help-section"><h3>Navigation</h3><div class="pe-help-row"><kbd>J</kbd> Next</div><div class="pe-help-row"><kbd>K</kbd> Prev</div><div class="pe-help-row"><kbd>SPACE</kbd> Next/Play</div><div class="pe-help-row"><kbd>P</kbd> PgDn</div><div class="pe-help-row"><kbd>O</kbd> PgUp</div></div><div class="pe-help-section"><h3>Actions</h3><div class="pe-help-row"><kbd>A</kbd> Upvote</div><div class="pe-help-row"><kbd>D</kbd> Downvote (10s undo)</div><div class="pe-help-row"><kbd>R</kbd> Read</div><div class="pe-help-row"><kbd>H</kbd> Bulk hide</div><div class="pe-help-row"><kbd>Ctrl+Z</kbd> Undo vote</div></div><div class="pe-help-section"><h3>Filters</h3><div class="pe-help-row"><kbd>1248</kbd> Hour filter</div><div class="pe-help-row"><kbd>S</kbd> Safe mode</div></div><div class="pe-help-section"><h3>UI</h3><div class="pe-help-row"><kbd>M</kbd> Settings</div><div class="pe-help-row"><kbd>T</kbd> Debug</div><div class="pe-help-row"><kbd>?</kbd> Help</div></div><div class="pe-help-footer">${STATE.sessionProcessed} proc | ${STATE.seenIDs.size} seen | ${STATE.upvotedIDs.size} up | ${STATE.readIDs.size} read | ${sn} config | ${STATE.scanStats.lastMs}ms scan</div></div>`; document.body.appendChild(o); o.querySelector('.pe-help-close-btn').onclick = toggleHelpOverlay; requestAnimationFrame(() => { bd.style.opacity = '1'; o.style.opacity = '1'; o.style.transform = 'translate(-50%,-50%) scale(1)'; }); }
 
@@ -1435,8 +1886,64 @@
     // Only STATE.hoveredPostEl tracking remains (needed for hover-based vote/read
     // actions); the .pe-nav-highlight toggling that used to fire here is removed.
     // The keyboard-driven J/K navigation highlight in navigatePost() is untouched.
-    document.addEventListener('mouseover', e => { const p = e.target.closest('.post'); if (p) { STATE.hoveredPostEl = p; } });
+    document.addEventListener('mouseover', e => { if (!e || !e.target || !e.target.closest) return; const p = e.target.closest('.post'); if (p) { STATE.hoveredPostEl = p; } });
+    // Native-arrow vote protection: stamp grace on the user's actual click, not
+    // on a later DOM scan that cannot tell hydration from a fresh upvote.
+    let nativeVoteClickFires = 0;
+    function onNativeVoteClick(e) {
+        nativeVoteClickFires++;
+        try {
+            if (!shouldAcceptVoteClick(e) || !e.target) return;
+            const dir = voteButtonDirection(e.target);
+            if (!dir) return;
+            const postEl = e.target.closest && e.target.closest('.post');
+            if (!postEl) return;
+            const uuid = getPostUUID(postEl);
+            if (!uuid) return;
+            const wasActive = voteControlIsActive(postEl, dir);
+            const delays = [0, 40, 120, 300, 700];
+            let i = 0;
+            const settle = () => {
+                try {
+                    const nowActive = voteControlIsActive(postEl, dir);
+                    if (!wasActive && nowActive) {
+                        if (dir === 'up') {
+                            NATIVE_UP_CLICKS.add(uuid);
+                            STATE.upvotedIDs.add(uuid);
+                            STATE.upvoteTimestamps.set(uuid, Date.now());
+                            STATE.downvotedIDs.delete(uuid);
+                        } else {
+                            NATIVE_UP_CLICKS.delete(uuid);
+                            STATE.downvotedIDs.add(uuid);
+                            STATE.upvotedIDs.delete(uuid);
+                            STATE.upvoteTimestamps.delete(uuid);
+                        }
+                        saveState();
+                        scheduleFullRescan();
+                        return;
+                    }
+                    if (wasActive && !nowActive) {
+                        if (dir === 'up') {
+                            NATIVE_UP_CLICKS.delete(uuid);
+                            STATE.upvotedIDs.delete(uuid);
+                            STATE.upvoteTimestamps.delete(uuid);
+                        } else {
+                            STATE.downvotedIDs.delete(uuid);
+                        }
+                        saveState();
+                        scheduleFullRescan();
+                        return;
+                    }
+                    i++;
+                    if (i < delays.length) setTimeout(settle, delays[i]);
+                } catch {}
+            };
+            settle();
+        } catch {}
+    }
+    document.addEventListener('click', onNativeVoteClick, true);
     document.addEventListener('keydown', e => {
+        if (!e || !e.target) return;
         if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) return;
         const k = e.key.toLowerCase();
         if (e.key === '?' || (e.shiftKey && k === '/')) { e.preventDefault(); toggleHelpOverlay(); return; }
@@ -1449,7 +1956,7 @@
             if (v) {
                 e.preventDefault();
                 if (document.activeElement === v) v.blur();
-                if (!STATE.hoverPinned && HOVER.box?.classList.contains('pe-visible')) { STATE.hoverPinned = true; HOVER.box.classList.add('pe-pinned'); }
+                if (!STATE.hoverPinned && HOVER.box?.classList.contains('pe-visible')) { STATE.hoverPinned = true; HOVER._userPinned = true; HOVER._pinAbandonSince = null; clearTimeout(HOVER._hideTimer); HOVER.box.classList.add('pe-pinned'); }
                 if (v.paused) v.play().catch(() => showSnack('Blocked', 'error')); else v.pause();
             } else { e.preventDefault(); navigatePost(1); }
             return;
@@ -1471,25 +1978,30 @@
     });
 
     // Status bar
-    function createStatusBar() { if (STATE.isPostPage) return; const b = document.createElement('div'); b.id = 'pe-status-bar'; document.body.appendChild(b); updateStatusBar(); setTimeout(() => { if (document.getElementById('gam-status-bar')) b.style.bottom = '48px'; }, 2000); }
-    function updateStatusBar() { const b = document.getElementById('pe-status-bar'); if (!b) return; const sn = SITE.isGAW ? 'GAW' : 'PDW'; b.innerHTML = `<span class="pe-pill-brand">${SCRIPT_NAME} ${VERSION} [${sn}]</span><span class="pe-pill-sep"></span><span class="pe-pill-stat"><b>${STATE.visibleCount}</b> vis</span><span class="pe-pill-stat"><b>${STATE.hiddenCount}</b> hid</span><span class="pe-pill-stat pe-session-stat">${STATE.sessionProcessed} proc</span>${CONFIG.safeMode?'<span class="pe-bar-badge">SAFE</span>':''}${CONFIG.keywords.length?'<span class="pe-bar-badge pe-bar-kw">KW:'+CONFIG.keywords.length+'</span>':''}${CONFIG.blocklist.length?'<span class="pe-bar-badge pe-bar-bl">BL:'+CONFIG.blocklist.length+'</span>':''}<span class="pe-pill-sep"></span><button id="pe-btn-post" class="pe-pill-btn pe-btn-post">POST</button><button id="pe-btn-hrs" class="pe-pill-btn">${CONFIG.maxHours}h</button><button id="pe-btn-safe" class="pe-pill-btn${CONFIG.safeMode?' pe-active':''}">S</button><button id="pe-btn-help" class="pe-pill-btn">?</button><button id="pe-btn-set" class="pe-pill-btn">M</button><button id="pe-btn-dbg" class="pe-pill-btn pe-btn-debug">DBG</button>`; document.getElementById('pe-btn-post').onclick = () => location.href = SITE.submitUrl(); document.getElementById('pe-btn-hrs').onclick = () => { const o = [1,2,4,8,12,24]; CONFIG.maxHours = o[(o.indexOf(CONFIG.maxHours)+1)%o.length]; saveState(); scheduleFullRescan(); showSnack(CONFIG.maxHours+'h', 'info'); }; document.getElementById('pe-btn-safe').onclick = () => { CONFIG.safeMode = !CONFIG.safeMode; scheduleFullRescan(); }; document.getElementById('pe-btn-help').onclick = toggleHelpOverlay; document.getElementById('pe-btn-set').onclick = () => { if (STATE.settingsPanelOpen) closeSettingsPanel(); else openSettingsPanel(); }; document.getElementById('pe-btn-dbg').onclick = captureDebug; }
+    let _lastStatusBarHtml = '';
+    function createStatusBar() { if (isLivePostPage()) return; if (!document.body) return; if (document.getElementById('pe-status-bar')) { updateStatusBar(); return; } const b = document.createElement('div'); b.id = 'pe-status-bar'; _lastStatusBarHtml = ''; document.body.appendChild(b); updateStatusBar(); setTimeout(() => { if (document.getElementById('gam-status-bar')) b.style.bottom = '48px'; }, 2000); }
+    function updateStatusBar() { const b = document.getElementById('pe-status-bar'); if (!b) return; const sn = SITE.isGAW ? 'GAW' : 'PDW'; const html = `<span class="pe-pill-brand">${SCRIPT_NAME} ${VERSION} [${sn}]</span><span class="pe-pill-sep"></span><span class="pe-pill-stat"><b>${STATE.visibleCount}</b> vis</span><span class="pe-pill-stat"><b>${STATE.hiddenCount}</b> hid</span><span class="pe-pill-stat pe-session-stat">${STATE.sessionProcessed} proc</span>${CONFIG.safeMode?'<span class="pe-bar-badge">SAFE</span>':''}${CONFIG.keywords.length?'<span class="pe-bar-badge pe-bar-kw">KW:'+CONFIG.keywords.length+'</span>':''}${CONFIG.blocklist.length?'<span class="pe-bar-badge pe-bar-bl">BL:'+CONFIG.blocklist.length+'</span>':''}<span class="pe-pill-sep"></span><button id="pe-btn-post" class="pe-pill-btn pe-btn-post">POST</button><button id="pe-btn-hrs" class="pe-pill-btn">${CONFIG.maxHours}h</button><button id="pe-btn-safe" class="pe-pill-btn${CONFIG.safeMode?' pe-active':''}">S</button><button id="pe-btn-help" class="pe-pill-btn">?</button><button id="pe-btn-set" class="pe-pill-btn">M</button><button id="pe-btn-dbg" class="pe-pill-btn pe-btn-debug">DBG</button>`; if (html === _lastStatusBarHtml && b.innerHTML) return; _lastStatusBarHtml = html; b.innerHTML = html; const postBtn = document.getElementById('pe-btn-post'); if (postBtn) postBtn.onclick = () => location.href = SITE.submitUrl(); const hrsBtn = document.getElementById('pe-btn-hrs'); if (hrsBtn) hrsBtn.onclick = () => { const o = [1,2,4,8,12,24]; CONFIG.maxHours = o[(o.indexOf(CONFIG.maxHours)+1)%o.length]; saveState(); scheduleFullRescan(); showSnack(CONFIG.maxHours+'h', 'info'); }; const safeBtn = document.getElementById('pe-btn-safe'); if (safeBtn) safeBtn.onclick = () => { CONFIG.safeMode = !CONFIG.safeMode; scheduleFullRescan(); }; const helpBtn = document.getElementById('pe-btn-help'); if (helpBtn) helpBtn.onclick = toggleHelpOverlay; const setBtn = document.getElementById('pe-btn-set'); if (setBtn) setBtn.onclick = () => { if (STATE.settingsPanelOpen) closeSettingsPanel(); else openSettingsPanel(); }; const dbgBtn = document.getElementById('pe-btn-dbg'); if (dbgBtn) dbgBtn.onclick = captureDebug; }
 
     // Settings panel
     function _readAndApplySettings() {
-        CONFIG.enabled = document.getElementById('pe-s-enabled').checked;
-        CONFIG.hideUpvoted = document.getElementById('pe-s-hideUp').checked;
-        CONFIG.hideDownvoted = document.getElementById('pe-s-hideDown').checked;
-        CONFIG.hideSidebar = document.getElementById('pe-s-sidebar').checked;
-        CONFIG.hoverZoom = document.getElementById('pe-s-hover').checked;
-        CONFIG.autoAdvance = document.getElementById('pe-s-auto').checked;
-        CONFIG.showDomainBadges = document.getElementById('pe-s-badges').checked;
-        CONFIG.showVoteIndicators = document.getElementById('pe-s-votes').checked;
-        CONFIG.debugMode = document.getElementById('pe-s-debug').checked;
+        const checked = (id, fallback) => { const el = document.getElementById(id); return el ? !!el.checked : fallback; };
+        CONFIG.enabled = checked('pe-s-enabled', CONFIG.enabled);
+        CONFIG.hideUpvoted = checked('pe-s-hideUp', CONFIG.hideUpvoted);
+        CONFIG.hideDownvoted = checked('pe-s-hideDown', CONFIG.hideDownvoted);
+        CONFIG.hideSidebar = checked('pe-s-sidebar', CONFIG.hideSidebar);
+        CONFIG.hoverZoom = checked('pe-s-hover', CONFIG.hoverZoom);
+        CONFIG.autoAdvance = checked('pe-s-auto', CONFIG.autoAdvance);
+        CONFIG.showDomainBadges = checked('pe-s-badges', CONFIG.showDomainBadges);
+        CONFIG.showVoteIndicators = checked('pe-s-votes', CONFIG.showVoteIndicators);
+        CONFIG.debugMode = checked('pe-s-debug', CONFIG.debugMode);
         const ah = document.querySelector('#pe-settings-panel .pe-hr-btn.active');
         if (ah) CONFIG.maxHours = parseInt(ah.dataset.h);
-        CONFIG.keywords = document.getElementById('pe-s-keywords').value.split(',').map(s=>s.trim()).filter(Boolean);
-        CONFIG.blocklist = document.getElementById('pe-s-blocklist').value.split(',').map(s=>s.trim()).filter(Boolean);
-        CONFIG.minScore = parseInt(document.getElementById('pe-s-minscore').value)||0;
+        const kw = document.getElementById('pe-s-keywords');
+        const bl = document.getElementById('pe-s-blocklist');
+        const ms = document.getElementById('pe-s-minscore');
+        if (kw) CONFIG.keywords = kw.value.split(',').map(s=>s.trim()).filter(Boolean);
+        if (bl) CONFIG.blocklist = bl.value.split(',').map(s=>s.trim()).filter(Boolean);
+        if (ms) CONFIG.minScore = parseInt(ms.value)||0;
         saveState();
         if (CONFIG.hideSidebar) document.body.classList.add('pe-no-side'); else document.body.classList.remove('pe-no-side');
         document.querySelectorAll('.post[data-pe-tweaked]').forEach(p => delete p.dataset.peTweaked);
@@ -1558,7 +2070,7 @@
     // =========================================================================
     // STYLES
     // =========================================================================
-    function injectStyles() { const s = document.createElement('style'); s.id = 'pe-styles'; s.textContent = `.pe-hidden{display:none!important}
+    function injectStyles() { if (document.getElementById('pe-styles')) return; if (!document.head) return; const s = document.createElement('style'); s.id = 'pe-styles'; s.textContent = `.pe-hidden{display:none!important}
 /* v1.1.0: hide Google/scored.co ads. ANTI-FRAGILE: targets stable semantic
    classes only (google-ad, googleAd, google-sponsored-links, sponsored,
    ad-unit, fullSizeAd) — NEVER the styled-components build hashes (sc-*)
@@ -1578,13 +2090,9 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
         // run a second #pe-hover-box alongside this one. The DOM IS shared —
         // claim it; if another engine already claimed, this load stands down.
         try {
-            const CLAIM = 'data-pe-engine';
-            const existing = document.documentElement.getAttribute(CLAIM);
-            if (existing && existing !== 'awesomizer') {
-                console.log(`[PE] ${VERSION} standing down — engine "${existing}" already claimed this page`);
-                return;
-            }
-            document.documentElement.setAttribute(CLAIM, 'awesomizer');
+            // A page script can spoof data-pe-owner. Ping first; take over if
+            // no live owner answers, same as the reload path.
+            if (!claimEngineOrStandDown()) return;
         } catch {}
         console.log(`[PE] ${SCRIPT_NAME} ${VERSION} | ${SITE.host} [${SITE.siteKey}] | per-site config`);
         await peDB.init(); if (peDB.db) peDB.cleanup();
@@ -1595,7 +2103,7 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
         // this is what makes domain badges + tweet/link hoverzoom work under MV3
         // (the old XHR-intercept path is inert in the isolated world). Fire-and-
         // forget; the staggered rescans below will pick up the data when it lands.
-        if (!STATE.isPostPage) primeCachesFromFeedApi();
+        if (!isLivePostPage()) primeCachesFromFeedApi();
         STATE.isHydrated = true; _doScanFeed(true);
         await new Promise(r => { let t = 0; const c = setInterval(() => { t++; _doScanFeed(false); if (document.querySelectorAll('.post').length >= 40 || t > 25) { clearInterval(c); r(); } }, 200); });
         await initPostPageId(); HOVER.init();
@@ -1632,16 +2140,33 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
         if (CONFIG.hideSidebar) document.body.classList.add('pe-no-side');
         const sk = 'pe_scroll_' + window.location.pathname.replace(/[^a-z0-9]/gi, '_').substring(0, 50);
         window.addEventListener('beforeunload', () => GM_setValue(sk, window.scrollY));
-        const ss = GM_getValue(sk, 0); if (ss > 0 && !STATE.isPostPage) setTimeout(() => window.scrollTo(0, ss), 300);
-        new MutationObserver(() => scheduleScan()).observe(document.querySelector('main') || document.body, { childList: true, subtree: true });
+        const ss = asFiniteNumber(GM_getValue(sk, 0), 0); if (ss > 0 && !isLivePostPage()) setTimeout(() => window.scrollTo(0, ss), 300);
+        const onSpaNav = () => { try { syncPathnameIfChanged(); } catch {} };
+        window.addEventListener('popstate', onSpaNav);
+        window.addEventListener('hashchange', onSpaNav);
+        // Isolated content-script worlds cannot see the page router's
+        // history.pushState. Detect location.pathname changes from the
+        // observer, scan loop, watchdog, and a short heartbeat instead.
+        _lastPathname = normalizePath(window.location.pathname);
+        setInterval(() => { try { syncPathnameIfChanged(); } catch {} }, 250);
+        // Observe the document root so SPA replacements of <main> are still seen.
+        // Skip a rescan ONLY when EVERY added/removed node in the batch is our UI.
+        const feedRoot = document.documentElement || document.body;
+        new MutationObserver(muts => {
+            try {
+                syncPathnameIfChanged();
+                if (mutationBatchIsOnlyExtensionUi(muts)) return;
+                scheduleScan();
+            } catch {}
+        }).observe(feedRoot, { childList: true, subtree: true });
         setInterval(() => _doScanFeed(true), 10000);
         // Re-prime caches every 2 min so newly-loaded feed posts (infinite scroll)
         // get their uuid->id + external link resolved. Throttled internally to 60s.
-        if (!STATE.isPostPage) setInterval(() => primeCachesFromFeedApi(), 120000);
+        if (!isLivePostPage()) setInterval(() => primeCachesFromFeedApi(), 120000);
         // Soft integrity sweep: recreate orphaned overlays without stomping loads.
         setInterval(() => {
             try { HOVER.ensureBox(); } catch {}
-            if (!document.getElementById('pe-status-bar') && !STATE.isPostPage) { try { createStatusBar(); } catch {} }
+            if (!document.getElementById('pe-status-bar') && !isLivePostPage()) { try { createStatusBar(); } catch {} }
             if (!document.getElementById('pe-styles')) { try { injectStyles(); } catch {} }
         }, 30000);
         // Extension-reload guard: chrome.runtime dies after update while tab stays open.
@@ -1667,6 +2192,15 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
             sendResponse({ enabled: CONFIG.enabled });
             return true;
         }
+        if (msg.type === 'FOXY_SET_CONFIG') {
+            const patch = msg.config && typeof msg.config === 'object' ? msg.config : {};
+            CONFIG = sanitizeConfig({ ...CONFIG, ...patch });
+            CONFIG.safeMode = false;
+            saveState();
+            scheduleFullRescan();
+            sendResponse({ ok: true, enabled: CONFIG.enabled, maxHours: CONFIG.maxHours });
+            return true;
+        }
         if (msg.type === 'FOXY_OPEN_SETTINGS') {
             openSettingsPanel();
             sendResponse({ ok: true });
@@ -1679,6 +2213,25 @@ div.sponsored.ad.ad-unit[style*="z-index: -9"]{display:none!important}body.pe-no
         }
         return false;
     });
+
+    try {
+        chrome.storage.onChanged.addListener((changes, area) => {
+            if (area !== 'local' || !changes) return;
+            const next = changes[CONFIG_STORAGE_KEY] && changes[CONFIG_STORAGE_KEY].newValue;
+            if (!next) return;
+            CONFIG = sanitizeConfig(next);
+            CONFIG.safeMode = false;
+            try { scheduleFullRescan(); } catch {}
+        });
+    } catch {}
+
+    try {
+        const hooksOn = (typeof globalThis !== 'undefined' && globalThis.__PE_ENABLE_TEST_HOOK__ === true)
+            || (typeof window !== 'undefined' && window.__PE_ENABLE_TEST_HOOK__ === true);
+        if (hooksOn) {
+            window.__PE_TEST__ = { preloadImage, cachedPreload, HOVER, STATE, CONFIG, syncUserPageInfiniteScroll, syncPathnameIfChanged, noticeSaveFailed, importConfig, onNativeVoteClick, getNativeVoteClickFires: () => nativeVoteClickFires };
+        }
+    } catch {}
 
     init();
 })();
