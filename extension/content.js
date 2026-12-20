@@ -6,7 +6,7 @@
 (async function() {
     'use strict';
 
-    const VERSION = '1.1.9';
+    const VERSION = '1.1.10';
     const SCRIPT_NAME = 'GAW Awesomizer';
 
     if (window.__PE_INIT) return;
@@ -464,6 +464,9 @@
                             div.style.cssText = 'padding:12px 16px;border-bottom:1px solid #2a2a2a;';
                             const postUrl = `${base}/p/${post.uuid || post.id}`;
                             const age = post.created ? Math.round((Date.now() / 1000 - post.created) / 3600) : '?';
+                            if (post.uuid && post.id) setUuidId(post.uuid, String(post.id));
+                            if (post.id) div.setAttribute('data-id', String(post.id));
+                            if (post.uuid) div.dataset.peUuid = String(post.uuid);
                             div.innerHTML = `
                                 <div style="display:flex;gap:12px;align-items:flex-start;">
                                     <div style="text-align:center;min-width:40px;">
@@ -472,7 +475,7 @@
                                     <div style="flex:1;">
                                         <a href="${postUrl}" style="color:#4A9EFF;text-decoration:none;font-size:15px;font-weight:600;line-height:1.3;">${escHtml(post.title || 'Untitled')}</a>
                                         ${post.link ? `<div style="font-size:11px;color:#555;margin-top:2px;">${escHtml(post.link.substring(0, 80))}</div>` : ''}
-                                        <div style="font-size:11px;color:#888;margin-top:4px;">${age}h ago • ${post.comment_count || 0} comments</div>
+                                        <div style="font-size:11px;color:#888;margin-top:4px;">${age}h ago • <a class="comments" href="${postUrl}">${post.comment_count || 0} comments</a></div>
                                     </div>
                                     ${post.preview?.url ? `<img src="${post.preview.url}" style="width:70px;height:50px;object-fit:cover;border-radius:4px;">` : ''}
                                 </div>`;
@@ -891,6 +894,33 @@
     // =========================================================================
     function getPostUUID(p) { if (!p || !p.querySelector) return null; if (p.dataset && p.dataset.peUuid) return p.dataset.peUuid; const l = p.querySelector('a[href*="/p/"]'); if (!l) return null; const href = l.getAttribute && l.getAttribute('href'); if (!href) return null; const m = href.match(RE.UUID_LINK); if (m) { if (p.dataset) p.dataset.peUuid = m[1]; return m[1]; } return null; }
     function getNumericPostId(p) { if (!p) return null; if (p.dataset && p.dataset.peNumericId) return p.dataset.peNumericId; const d = p.getAttribute && p.getAttribute('data-id'); if (d && RE.NUMERIC_ID_6.test(d)) { if (p.dataset) p.dataset.peNumericId = d; return d; } let el = p; for (let i = 0; i < 6; i++) { if (el.id && RE.NUMERIC_ID_6.test(el.id)) { if (p.dataset) p.dataset.peNumericId = el.id; return el.id; } el = el.parentElement; if (!el) break; } const uuid = getPostUUID(p); if (uuid && STATE.uuidToIdMap.has(uuid)) { const n = STATE.uuidToIdMap.get(uuid); if (p.dataset) p.dataset.peNumericId = n; return n; } if (STATE.isPostPage && STATE.currentPostNumericId) { if (p.dataset) p.dataset.peNumericId = STATE.currentPostNumericId; return STATE.currentPostNumericId; } return null; }
+    // Comment-count hover used to require a /p/ anchor whose own text started
+    // with "N comment". Profile cards often put that count in a plain node, and
+    // /u/<name>/comments rows are .comment rather than .post. Keep the feed
+    // trigger (a short "N comments" label) and resolve the post from the card.
+    function isCommentCountLabel(text) {
+        const t = String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (!t || t.length > 48) return false;
+        return RE.COMMENT_TEXT.test(t) || /(?:^|[^\w])\d+\s*comments?\b/.test(t);
+    }
+    function commentHoverContainer(t) {
+        if (!t || typeof t.closest !== 'function') return null;
+        return t.closest('.post') || t.closest('.comment, .thing');
+    }
+    function postPermalinkFrom(el) {
+        if (!el) return '';
+        if (el.getAttribute) {
+            const own = el.getAttribute('href') || '';
+            if (own.includes('/p/')) return own;
+        }
+        if (!el.querySelector) return '';
+        const a = el.querySelector('a.comments[href*="/p/"], a[href*="/p/"]');
+        return a ? (a.getAttribute('href') || '') : '';
+    }
+    function uuidFromPostHref(href) {
+        const m = String(href || '').match(RE.UUID_LINK);
+        return m ? m[1] : '';
+    }
     // v1.1.2: the modern scored.co UI (patriots.win) has NO <time datetime> and
     // renders "1 week ago" / "2 months ago" past ~6 days — the old regex didn't
     // know week/month/year, so week-old+ posts parsed as age 0 and NEVER hid
@@ -1463,7 +1493,18 @@
             // _isCommentLink gate carve-out), and username links move before the
             // gate too — yielding to GAW ModTools when it is present (both
             // extensions otherwise stack a card on the same /u/ anchor).
-            if (link) { const lt = (t.textContent||'').trim().toLowerCase(); const ft = (link.textContent||'').trim().toLowerCase(); const h = link.getAttribute('href')||''; if ((RE.COMMENT_TEXT.test(lt) || RE.COMMENT_TEXT.test(ft)) && h.includes('/p/')) { let nid = postEl ? getNumericPostId(postEl) : null; if (!nid) { const um = h.match(/\/p\/([a-zA-Z0-9]+)/); if (um) nid = STATE.uuidToIdMap.get(um[1]) || await fetchNumericIdForUuid(um[1]); } if (nid) return { type: TT.COMMENTS, numericId: nid, key: 'comments:' + nid }; } }
+            const commentLabel = isCommentCountLabel(t.textContent || '') || (link && isCommentCountLabel(link.textContent || ''));
+            if (commentLabel) {
+                const container = postEl || commentHoverContainer(t);
+                if (container && container.classList && container.classList.contains('post')) STATE.hoveredPostEl = container;
+                let nid = (container && container.classList && container.classList.contains('post')) ? getNumericPostId(container) : null;
+                const href = (link && (link.getAttribute('href') || '')) || postPermalinkFrom(container) || '';
+                if (!nid) {
+                    const uuid = uuidFromPostHref(href);
+                    if (uuid) nid = STATE.uuidToIdMap.get(uuid) || await fetchNumericIdForUuid(uuid);
+                }
+                if (nid) return { type: TT.COMMENTS, numericId: nid, key: 'comments:' + nid };
+            }
             const _modtoolsPresent = !!(document.getElementById('gam-tooltip') || window.__GAM_MT_LOADED);
             if (link) {
                 const h = link.getAttribute('href')||'';

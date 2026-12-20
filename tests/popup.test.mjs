@@ -27,7 +27,7 @@ function makeChrome({
   const chrome = {
     runtime: {
       lastError: null,
-      getManifest: () => ({ version: '1.1.9' }),
+      getManifest: () => ({ version: '1.1.10' }),
     },
     tabs: {
       query: async () => (missingTab ? [{}] : [{ id: 7, url }]),
@@ -68,7 +68,7 @@ async function openPopup(opts = {}) {
   const start = Date.now();
   while (Date.now() - start < 1500) {
     const wired = typeof window.document.getElementById('enabledToggle')?.onchange === 'function';
-    const versioned = window.document.getElementById('version')?.textContent === 'v1.1.9';
+    const versioned = window.document.getElementById('version')?.textContent === 'v1.1.10';
     if (wired && versioned) break;
     await new Promise(r => setTimeout(r, 20));
   }

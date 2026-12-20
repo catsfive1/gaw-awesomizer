@@ -42,6 +42,9 @@ const sanitizeConfig = loadFn(src, 'sanitizeConfig', {
 const normalizePath = loadFn(src, 'normalizePath');
 const isFilterExemptPath = loadFn(src, 'isFilterExemptPath', { normalizePath });
 const isUserProfilePath = loadFn(src, 'isUserProfilePath', { normalizePath });
+const isCommentCountLabel = loadFn(src, 'isCommentCountLabel', {
+  RE: { COMMENT_TEXT: /^\d+\s*comment/ },
+});
 const isLivePostPage = loadFn(src, 'isLivePostPage', { normalizePath });
 const shouldAcceptVoteClick = loadFn(src, 'shouldAcceptVoteClick');
 const isPeUiNode = loadFn(src, 'isPeUiNode');
@@ -99,6 +102,26 @@ test('normalizePath: decodes %75/%2F, strips query/hash/trailing slash, lowercas
   assert.equal(isUserProfilePath('/%75/alice/'), true);
   assert.equal(isLivePostPage('/P/xyz/'), true);
   assert.equal(isFilterExemptPath('/%75/alice'), true);
+});
+
+test('isUserProfilePath: /u/<name>, /posts, /comments, query, hash, and encoded paths', () => {
+  assert.equal(isUserProfilePath('/u/alice'), true);
+  assert.equal(isUserProfilePath('/u/alice/'), true);
+  assert.equal(isUserProfilePath('/u/alice/posts'), true);
+  assert.equal(isUserProfilePath('/u/alice/comments'), true);
+  assert.equal(isUserProfilePath('/u/alice/comments/?sort=new#top'), true);
+  assert.equal(isUserProfilePath('/U/Alice/Posts/?x=1'), true);
+  assert.equal(isUserProfilePath('/%75/alice/comments'), true);
+  assert.equal(isUserProfilePath('/'), false);
+  assert.equal(isUserProfilePath('/p/uuid0/slug'), false);
+});
+
+test('isCommentCountLabel: accepts short comment-count labels and rejects post titles', () => {
+  assert.equal(isCommentCountLabel('12 comments'), true);
+  assert.equal(isCommentCountLabel('1 comment'), true);
+  assert.equal(isCommentCountLabel('• 4 comments'), true);
+  assert.equal(isCommentCountLabel('Post 0 title'), false);
+  assert.equal(isCommentCountLabel('this is a long comment body that should never count as a hover label because it is not a count'), false);
 });
 
 test('shouldAcceptVoteClick: rejects untrusted, non-left, and modified clicks', () => {
@@ -351,8 +374,8 @@ test('MN-7 resetInflightFlag clears page and api loading flags', () => {
   assert.equal(resetInflightFlag(flags, 'nope'), false);
 });
 
-test('VERSION and manifest stay in lockstep at 1.1.9', async () => {
+test('VERSION and manifest stay in lockstep at 1.1.10', async () => {
   const manifest = JSON.parse(loadSource('../extension/manifest.json'));
-  assert.equal(manifest.version, '1.1.9');
-  assert.match(src, /const VERSION = '1.1.9'/);
+  assert.equal(manifest.version, '1.1.10');
+  assert.match(src, /const VERSION = '1.1.10'/);
 });

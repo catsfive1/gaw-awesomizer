@@ -18,8 +18,9 @@ function makeChrome(storageSeed = {}, opts = {}) {
   const runtime = {
     id: 'test-extension-id',
     lastError: null,
-    getManifest: () => ({ version: '1.1.9' }),
+    getManifest: () => ({ version: '1.1.10' }),
     sendMessage: (msg, cb) => {
+      if (typeof opts.relay === 'function' && opts.relay(msg, cb)) return;
       if (typeof cb === 'function') cb({ ok: false, error: 'network', status: 0 });
     },
     onMessage: { addListener: (fn) => listeners.push(fn) },
@@ -101,7 +102,7 @@ function feedHtml(n, ageHours = 1) {
   return `<!DOCTYPE html><html><head></head><body><main>${posts}</main></body></html>`;
 }
 
-async function boot({ url = 'https://greatawakening.win/', html, storage = {}, claim = null, owner = null, failWrites = false, fetchImpl = null, preloadTimeoutMs = null, enableTestHook = true } = {}) {
+async function boot({ url = 'https://greatawakening.win/', html, storage = {}, claim = null, owner = null, failWrites = false, fetchImpl = null, preloadTimeoutMs = null, enableTestHook = true, relay = null } = {}) {
   const dom = new JSDOM(html || feedHtml(40, 1), {
     url,
     pretendToBeVisual: true,
@@ -117,7 +118,7 @@ async function boot({ url = 'https://greatawakening.win/', html, storage = {}, c
   };
   if (preloadTimeoutMs) window.__PE_PRELOAD_TIMEOUT_MS = preloadTimeoutMs;
   if (enableTestHook) window.__PE_ENABLE_TEST_HOOK__ = true;
-  const bag = makeChrome(storage, { failWrites });
+  const bag = makeChrome(storage, { failWrites, relay });
   window.chrome = bag.chrome;
   if (claim) window.document.documentElement.setAttribute('data-pe-engine', claim);
   if (owner) window.document.documentElement.setAttribute('data-pe-owner', owner);
@@ -615,5 +616,140 @@ test('boot: popup FOXY_GET_STATUS and FOXY_SET_CONFIG talk to the live tab', asy
     });
     assert.equal(after.enabled, false);
     assert.equal(after.maxHours, 2);
+  } finally { shutdown(ctx); }
+});
+
+function commentRelay(msg, cb) {
+  if (!msg || msg.type !== 'FOXY_FETCH') return false;
+  const url = String(msg.url || '');
+  if (url.includes('comments=true')) {
+    cb({
+      status: 200,
+      kind: 'json',
+      text: JSON.stringify({
+        comments: [{ author: 'bob', score: 7, raw_content: 'Hovered profile comment preview text', comment_parent_id: 0 }],
+      }),
+    });
+    return true;
+  }
+  if (/\/p\//.test(url)) {
+    cb({ status: 200, kind: 'html', text: '<html><body>{"id": 4242424}</body></html>' });
+    return true;
+  }
+  return false;
+}
+
+function profilePostHtml({ linkedCount = true, commentRow = false } = {}) {
+  const count = linkedCount
+    ? '<a class="comments" href="/p/uuidProf/slug/">6 comments</a>'
+    : '<span class="comment-count">6 comments</span>';
+  if (commentRow) {
+    return `<!DOCTYPE html><html><head></head><body><main>
+      <div class="comment">
+        <a href="/p/uuidProf/slug/99">parent post</a>
+        <div class="body">a profile comment body</div>
+        ${count}
+      </div>
+    </main></body></html>`;
+  }
+  return `<!DOCTYPE html><html><head></head><body><main>
+    <div class="post" data-id="4242424" data-author="alice">
+      <div class="body">
+        <a class="title" href="/p/uuidProf/slug/">Profile post title</a>
+        <div class="details">${count}</div>
+      </div>
+    </div>
+  </main></body></html>`;
+}
+
+async function waitForHoverBox(window) {
+  const start = Date.now();
+  while (Date.now() - start < 8000) {
+    if (window.document.getElementById('pe-hover-box') && window.__PE_TEST__ && window.__PE_TEST__.HOVER) return;
+    await new Promise(r => setTimeout(r, 40));
+  }
+  throw new Error('hover box never initialized');
+}
+
+async function hoverAndWaitForComments(window, el) {
+  el.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true, clientX: 24, clientY: 24 }));
+  const start = Date.now();
+  while (Date.now() - start < 2500) {
+    const box = window.document.getElementById('pe-hover-box');
+    const text = box ? (box.textContent || '') : '';
+    if (text.includes('Hovered profile comment preview text') || text.includes('TOP ')) return text;
+    await new Promise(r => setTimeout(r, 40));
+  }
+  const box = window.document.getElementById('pe-hover-box');
+  return box ? (box.textContent || '') : '';
+}
+
+test('boot: /u/<name> comment-count hover opens the same comments preview as the feed', async () => {
+  const ctx = await boot({
+    url: 'https://greatawakening.win/u/alice/?tab=posts#top',
+    html: profilePostHtml({ linkedCount: true }),
+    relay: commentRelay,
+  });
+  const { window } = ctx;
+  try {
+    await waitForHoverBox(window);
+    const link = window.document.querySelector('a.comments');
+    assert.ok(link);
+    const text = await hoverAndWaitForComments(window, link);
+    assert.match(text, /Hovered profile comment preview text/);
+  } finally { shutdown(ctx); }
+});
+
+test('boot: /u/<name>/posts unlinked comment count still opens the comments preview', async () => {
+  const ctx = await boot({
+    url: 'https://patriots.win/u/alice/posts',
+    html: profilePostHtml({ linkedCount: false }),
+    relay: commentRelay,
+  });
+  const { window } = ctx;
+  try {
+    await waitForHoverBox(window);
+    const count = window.document.querySelector('.comment-count');
+    const text = await hoverAndWaitForComments(window, count);
+    assert.match(text, /Hovered profile comment preview text/);
+  } finally { shutdown(ctx); }
+});
+
+test('boot: /u/<name>/comments comment-count hover resolves the parent post', async () => {
+  const ctx = await boot({
+    url: 'https://greatawakening.win/u/alice/comments?sort=new#list',
+    html: profilePostHtml({ linkedCount: true, commentRow: true }),
+    relay: commentRelay,
+  });
+  const { window } = ctx;
+  try {
+    await waitForHoverBox(window);
+    const link = window.document.querySelector('a.comments');
+    const text = await hoverAndWaitForComments(window, link);
+    assert.match(text, /Hovered profile comment preview text/);
+  } finally { shutdown(ctx); }
+});
+
+test('boot: feed comment-count hover still works and post titles still do not open comments', async () => {
+  const html = `<!DOCTYPE html><html><head></head><body><main>
+    <div class="post" data-id="4242424" data-author="alice">
+      <div class="thumb"><img src="https://media.scored.co/preview/x.png" width="66" height="66"></div>
+      <div class="body">
+        <a class="title" href="/p/uuidProf/slug/">Feed post title</a>
+        <a class="comments" href="/p/uuidProf/slug/">6 comments</a>
+      </div>
+    </div>
+  </main></body></html>`;
+  const ctx = await boot({ url: 'https://greatawakening.win/', html, relay: commentRelay });
+  const { window } = ctx;
+  try {
+    await waitForHoverBox(window);
+    const title = window.document.querySelector('a.title');
+    title.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true, clientX: 24, clientY: 24 }));
+    await new Promise(r => setTimeout(r, 350));
+    const box = window.document.getElementById('pe-hover-box');
+    assert.equal((box.textContent || '').includes('Hovered profile comment preview text'), false);
+    const text = await hoverAndWaitForComments(window, window.document.querySelector('a.comments'));
+    assert.match(text, /Hovered profile comment preview text/);
   } finally { shutdown(ctx); }
 });
